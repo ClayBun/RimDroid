@@ -375,6 +375,12 @@ public class SettingsFragment extends Fragment {
             inst.setTexTier(tier);
         });
 
+        // Low-RAM mode (RimWorld 1.7, ClrActivity): deeper texture shrink + conservative .NET GC.
+        // Opt-in per instance; takes effect on the next launch.
+        Switch swLowRam = view.findViewById(R.id.sw_low_ram);
+        swLowRam.setChecked(inst.isLowRamMode());
+        swLowRam.setOnCheckedChangeListener((btn, checked) -> inst.setLowRamMode(checked));
+
         // Text size (RimWorld 1.7 only): 100 / 120 / 130 / 140 %. Takes effect on the next launch.
         boolean waylith = engineInstance != null && com.rimdroid.game.DotnetEngine.isWaylith(engineInstance);
         view.findViewById(R.id.card_text_scale).setVisibility(waylith ? View.VISIBLE : View.GONE);

@@ -113,7 +113,10 @@ Java_com_rimdroid_ClrActivity_runClr(JNIEnv* env, jclass clazz, jstring jCoreclr
     const char* coreclrPath = (*env)->GetStringUTFChars(env, jCoreclr, NULL);
     const char* assembly = (*env)->GetStringUTFChars(env, jAssembly, NULL);
     const char* logFile = (*env)->GetStringUTFChars(env, jLogFile, NULL);
-    g_log = fopen(logFile, "w");
+    // Append, not truncate: ClrActivity truncated the file for this launch, and it, this host
+    // and the startup hook (RIMDROID_HOOK_LOG) all append to it. A "w" stream keeps its own
+    // offset and would overwrite lines the others appended after it.
+    g_log = fopen(logFile, "a");
     redirect_std();
     {   // The game's folder is the working directory, as on a PC (Data/, Mods/, steam_appid.txt).
         char dir[1024];

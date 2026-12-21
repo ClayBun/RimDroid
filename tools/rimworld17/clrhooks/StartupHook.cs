@@ -305,11 +305,46 @@ internal static class StartupHook
         return code;
     }
 
-    /** To logcat and to dotnet.log (stdout goes there through libclrhost). */
+    // Where Say's lines also land as a file: RIMDROID_HOOK_LOG (ClrActivity sets it to the
+    // instance's dotnet.log). Console.WriteLine was supposed to reach dotnet.log through
+    // libclrhost's stdout pipe, but on Android .NET routes Console to logcat instead, so reports
+    // carried a dotnet.log with no [RimDroid] line at all (2026-12-21/22). The hook therefore
+    // appends to the file itself. Fallback: dotnet.log beside the game assembly (the working
+    // directory is the game folder), for a launch that did not set the variable.
+    static readonly object sayGate = new object();
+    static string hookLogPath;
+    static bool hookLogResolved;
+
+    static string HookLogPath()
+    {
+        if (!hookLogResolved)
+        {
+            hookLogResolved = true;
+            try
+            {
+                string env = Environment.GetEnvironmentVariable("RIMDROID_HOOK_LOG");
+                hookLogPath = !string.IsNullOrEmpty(env) ? env
+                    : Path.Combine(AppContext.BaseDirectory, "dotnet.log");
+            }
+            catch { hookLogPath = null; }
+        }
+        return hookLogPath;
+    }
+
+    /** To logcat, to the console, and appended to dotnet.log (see HookLogPath). Never throws:
+     *  a log that cannot be written must not take the game's startup down with it. */
     static void Say(int priority, string text)
     {
         Log(priority, text);
-        try { Console.WriteLine("[RimDroid] " + text); Console.Out.Flush(); } catch { }
+        string line = "[RimDroid] " + text;
+        try { Console.WriteLine(line); Console.Out.Flush(); } catch { }
+        try
+        {
+            string path = HookLogPath();
+            if (path == null) return;
+            lock (sayGate) File.AppendAllText(path, line + "\n");
+        }
+        catch { }
     }
 
     // ---- assemblies -----------------------------------------------------------------------------

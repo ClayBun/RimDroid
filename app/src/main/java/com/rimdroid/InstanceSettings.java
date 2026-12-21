@@ -202,6 +202,19 @@ public class InstanceSettings {
         p.edit().putInt(pfx + "tex_tier", tier).apply();
     }
 
+    // --- Low-RAM mode (RimWorld 1.7 only, ClrActivity): texture shrink from 256 on a side, a
+    // memory-conserving .NET GC and a GC heap hard limit (ClrLaunchEnv). Opt-in and off by
+    // default: on a phone with RAM to spare it only costs texture sharpness and GC CPU, and a
+    // heap limit that is too tight for a big mod list can OOM the game instead of the OS killing
+    // it. For 4 GB phones where the game force-closes under memory pressure. ---
+    public boolean isLowRamMode() {
+        return p.getBoolean(pfx + "low_ram", false);
+    }
+
+    public void setLowRamMode(boolean v) {
+        p.edit().putBoolean(pfx + "low_ram", v).apply();
+    }
+
     // --- Text size, RimWorld 1.7: the game's text in percent (100 / 120 / 130 / 140), windows keep
     // their size. 120 by default: at 100 the text is hard to read on a phone. ---
     public static final int[] TEXT_SCALES = { 100, 120, 130, 140 };

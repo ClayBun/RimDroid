@@ -80,6 +80,8 @@
     <string name="texq_hint">Shrinks textures to save memory and gain FPS — needed to load several DLC on weaker phones. It mainly affects vegetation and resources; pawns and animals are never touched. Low is a good balance; Ultra low is a bit faster but plants look blurry.</string>
     <string name="text_scale_label">Text size</string>
     <string name="text_scale_hint">Makes the game\'s text bigger; windows and buttons keep their size. At 130–140 % some labels in narrow fields may not fit. RimWorld 1.7 only.</string>
+    <string name="low_ram_label">Low-RAM mode (RimWorld 1.7)</string>
+    <string name="low_ram_hint">For phones that run out of memory (about 4 GB): shrinks smaller textures too and makes the game return unused memory sooner. Textures get blurrier and loading can stutter more; turn it off if the game starts crashing while loading mods. Takes effect on the next launch.</string>
     <string name="texq_no">No</string>
     <string name="texq_low">Low</string>
     <string name="texq_ultra">Ultra low</string>
