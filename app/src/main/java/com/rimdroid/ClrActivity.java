@@ -38,6 +38,7 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
     /** nativeCreate has been sent: the engine knows this activity. */
     private static volatile boolean waylithCreated;
     private int displayW, displayH, displayHz;   // what the engine is told about the display
+    private int fpsCap;   // the instance's frame-rate cap (Settings -> Frame rate), 0 = no limit
 
     /** From libclrhost (rd_clr_waylith_ready), on the runtime's thread: AndroidHost.Initialize ran. */
     @SuppressWarnings("unused")
@@ -192,7 +193,8 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
         String instanceName = getIntent().getStringExtra(EXTRA_INSTANCE);
         InstanceSettings settings = instanceName != null ? new InstanceSettings(instanceName) : null;
         dragPan = settings == null || settings.isDragPan();
-        float refresh = useFastestRefreshRate(settings != null ? settings.getFpsCap() : 0);
+        fpsCap = settings != null ? settings.getFpsCap() : 0;
+        float refresh = useFastestRefreshRate(fpsCap);
         surface = new android.view.SurfaceView(this);
         // The instance's render size (Settings: render scale or a black-margin preset), as on the 1.6
         // native engine: the game draws into a smaller buffer that the compositor scales up; a preset
@@ -214,9 +216,11 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
         surface.getHolder().addCallback(new android.view.SurfaceHolder.Callback() {
             @Override public void surfaceCreated(android.view.SurfaceHolder h) {}
             @Override public void surfaceChanged(android.view.SurfaceHolder h, int format, int w, int hh) {
-                // The game's frames come at the display's fastest rate; say so for this surface too.
-                if (android.os.Build.VERSION.SDK_INT >= 30 && refresh > 0) {
-                    try { h.getSurface().setFrameRate(refresh, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT); }
+                // Vote for the rate frames will really come at: the instance's cap when one is set
+                // (the present pacing in libvulkan.so enforces it), else the display's fastest.
+                float rate = fpsCap > 0 ? Math.min(fpsCap, refresh) : refresh;
+                if (android.os.Build.VERSION.SDK_INT >= 30 && rate > 0) {
+                    try { h.getSurface().setFrameRate(rate, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT); }
                     catch (RuntimeException ignored) {}
                 }
                 bufferW = w; bufferH = hh;
@@ -347,6 +351,12 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
             android.system.Os.setenv("RIMDROID_TEXT_SCALE", String.valueOf(gi.settings().getTextScale() / 100f), true);
             android.system.Os.setenv("RIMDROID_TEX_SHRINK_MIN", tier == com.rimdroid.InstanceSettings.TEX_ULTRA ? "512"
                     : tier == com.rimdroid.InstanceSettings.TEX_LOW ? "1024" : "2048", true);
+            // Frame-rate cap (Settings -> Frame rate): libvulkan.so paces vkQueuePresentKHR to it
+            // (vulkan_wrapper.c). Telling the game the cap is the display refresh rate (above) is
+            // not enough on 1.7.5013+: Waylith paces from the real vsync, so FPS ran past the cap.
+            int cap = gi.settings().getFpsCap();
+            android.system.Os.setenv("RIMDROID_FPS_CAP", String.valueOf(cap), true);
+            Log.i(TAG, "FPS cap " + (cap > 0 ? cap + " (enforced at present)" : "off"));
             // GPUs without BC textures: libvulkan.so re-encodes them to ETC2/EAC; DotnetEngine has
             // turned the engine's GPU encoder off for it (propertiesFor, above).
             if (DotnetEngine.bcConversion(gi)) android.system.Os.setenv("RIMDROID_BC_CONVERT", "1", true);
@@ -449,8 +459,9 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
 
     /**
      * Asks for the display's fastest refresh rate at its current resolution (120 Hz on most recent
-     * phones; Android otherwise may keep a game at 60), and tells the game: RimWorld caps its frame
-     * rate at the refresh rate it reads from GLFW. Returns that rate, 0 if unknown.
+     * phones; Android otherwise may keep a game at 60), and tells the game that rate (or the
+     * instance's cap, when lower). The cap itself is enforced at present by libvulkan.so (see
+     * run()); the reported rate alone did not hold Waylith to it. Returns the fastest rate.
      */
     private float useFastestRefreshRate(int fpsCap) {
         android.view.Display display = getWindowManager().getDefaultDisplay();

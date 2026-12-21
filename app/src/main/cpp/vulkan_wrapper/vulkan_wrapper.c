@@ -19,6 +19,8 @@
 #include <sys/stat.h>
 #include <vulkan/vulkan.h>
 
+#include "fps_pacer.h"
+
 #define API __attribute__((visibility("default")))
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkwrap", __VA_ARGS__)
 // Pipeline diagnosis (2026-10-17), defined further down with the rest of it.
@@ -74,9 +76,47 @@ static PFN_vkAcquireNextImageKHR g_acquire;
 // libglfw.so (glfw_android.c): one tick per presented frame, read by the FPS overlay.
 extern void rd_frame_tick(void) __attribute__((weak));
 
+// Frame-rate cap (Settings -> Frame rate), enforced here: ClrActivity passes the instance's
+// cap as RIMDROID_FPS_CAP before the runtime starts (0/absent = no limit). Reporting the cap
+// to the game as the display refresh rate was not enough on 1.7.5013+ (Waylith paces from the
+// real vsync and ignores it), so presents are paced directly, as on the 1.6 engines
+// (rimdroid.c). The sleep is after the present is queued, on the engine's render thread: it
+// delays the next frame's work, never the frame just shown, and it is a plain nanosleep, so
+// the CPU is freed for the simulation instead of spinning. See fps_pacer.h for the pacing.
+static rd_fps_pacer g_fps_pacer;
+static int g_fps_pacer_ready;
+static pthread_mutex_t g_fps_pacer_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t fps_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void fps_cap_pace(void) {
+    pthread_mutex_lock(&g_fps_pacer_lock);
+    if (!g_fps_pacer_ready) {
+        g_fps_pacer_ready = 1;
+        const char* e = getenv("RIMDROID_FPS_CAP");
+        long cap = e ? strtol(e, NULL, 10) : 0;
+        g_fps_pacer.interval_ns = rd_fps_interval_ns(cap);
+        LOGI("FPS cap %s (RIMDROID_FPS_CAP=%s)", g_fps_pacer.interval_ns ? "enforced at present" : "off",
+             e ? e : "(unset)");
+    }
+    uint64_t deadline = rd_fps_pace(&g_fps_pacer, fps_now_ns());
+    if (deadline) {
+        struct timespec ts = { (time_t)(deadline / 1000000000ull), (long)(deadline % 1000000000ull) };
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) != 0) { /* EINTR: sleep on */ }
+    }
+    pthread_mutex_unlock(&g_fps_pacer_lock);
+}
+
 static VkResult VKAPI_CALL present_wrap(VkQueue q, const VkPresentInfoKHR* info) {
     VkResult r = g_present(q, info);
     if (rd_frame_tick) rd_frame_tick();
+    // Pace only frames that really presented; on a lost surface the engine must hear about
+    // it at once, not after a cap sleep.
+    if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) fps_cap_pace();
     if (rd_surface_stale && rd_surface_stale()) return VK_ERROR_SURFACE_LOST_KHR;
     if (info->pResults) for (uint32_t i = 0; i < info->swapchainCount; i++)
         if (info->pResults[i] == VK_SUBOPTIMAL_KHR) info->pResults[i] = VK_SUCCESS;
