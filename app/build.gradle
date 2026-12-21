@@ -141,6 +141,37 @@ tasks.register("fetchDotnetRuntime") {
 }
 preBuild.dependsOn fetchDotnetRuntime
 
+// RimDroidClrHooks.dll is checked in (src/dotnet/assets), but when a .NET SDK is around the
+// build recompiles it from tools/rimworld17/clrhooks/*.cs, so the APK always carries the hook
+// source in the tree being built. Without an SDK (ordinary local builds) the checked-in DLL is
+// used as before. CI runners have the SDK, so CI builds never ship a stale hook binary.
+tasks.register("rebuildClrhooks") {
+    dependsOn fetchDotnetRuntime
+    onlyIf { dotnetEngineEnabled }
+    doLast {
+        def sdkRoots = [System.getenv("DOTNET_ROOT"), "/usr/share/dotnet", "/usr/lib/dotnet",
+                        "${System.getProperty('user.home')}/.dotnet"].findAll { it }
+        def candidates = sdkRoots.collectMany { root ->
+            def sdk = new File(root, "sdk")
+            sdk.isDirectory() ? sdk.listFiles().collect { new File(it, "Roslyn/bincore/csc.dll") } : []
+        }.findAll { it.isFile() }
+        def csc = candidates ? candidates.sort { it.path }.last() : null
+        if (csc == null) {
+            logger.lifecycle("rebuildClrhooks: no .NET SDK found, using checked-in RimDroidClrHooks.dll")
+            return
+        }
+        def script = rootProject.file("tools/rimworld17/build_clrhooks.sh")
+        def proc = new ProcessBuilder("sh", script.absolutePath)
+                .directory(rootProject.projectDir).redirectErrorStream(true)
+        proc.environment().put("CSC_DLL", csc.absolutePath)
+        proc.environment().put("DOTNET", "dotnet")
+        def p = proc.start()
+        p.inputStream.eachLine { logger.lifecycle(it) }
+        if (p.waitFor() != 0) throw new GradleException("rebuildClrhooks failed")
+    }
+}
+preBuild.dependsOn rebuildClrhooks
+
 // Lib.Harmony (MIT, Andreas Pardeike) from NuGet, pinned by hash: 0Harmony.dll goes into the
 // built-in mod's Assemblies, so every player of the native engine has Harmony for RimDroid's
 // own patches (list scrolling, DDS textures) whether or not they use mods. Same copy every mod
