@@ -20,6 +20,7 @@
 #include <vulkan/vulkan.h>
 
 #include "fps_pacer.h"
+#include "tex_shrink.h"
 
 #define API __attribute__((visibility("default")))
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkwrap", __VA_ARGS__)
@@ -387,6 +388,7 @@ static ShrunkImage g_shrunk[SHRUNK], g_shrunkSpare[SHRUNK];
 static int g_shrunkUsed;          // set once anything was shrunk: the fast path for everything else
 static unsigned g_shrunkLive, g_shrunkReserved, g_shrunkTombs;
 static int g_shrinkOn = -1;       // -1: not read yet
+static int g_shrinkBothSides;     // low-RAM mode: both sides must reach the minimum (tex_shrink.h)
 static unsigned g_shrinkMin = 2048, g_shrinkCount, g_shrinkReadbacks;
 static VkDeviceSize g_shrinkSavedApprox;
 
@@ -1057,6 +1059,7 @@ static VkResult VKAPI_CALL resetcb_wrap(VkCommandBuffer cb, VkCommandBufferReset
 // Readback of a shrunk texture (vkCmdCopyImageToBuffer of level 0) would hand the engine half-size
 // data under the full-size name: logged loudly, not expected with a built texture cache.
 // RIMDROID_TEX_SHRINK=0 turns it off; RIMDROID_TEX_SHRINK_MIN (default 2048) is the smallest side.
+// Low-RAM mode sets the minimum to 256 plus RIMDROID_TEX_SHRINK_BOTH_SIDES=1 (tex_shrink.h).
 static PFN_vkDestroyImage g_destroyImage;
 static PFN_vkCreateImageView g_createView;
 static PFN_vkCmdCopyBufferToImage g_copyB2I;
@@ -1076,7 +1079,10 @@ static void shrink_config(void) {
     g_shrinkOn = !(e && e[0] == '0');
     e = getenv("RIMDROID_TEX_SHRINK_MIN");
     if (e && atoi(e) >= 256) g_shrinkMin = (unsigned)atoi(e);
-    MLOG("texture shrink %s, from %u texels on a side", g_shrinkOn ? "on" : "off", g_shrinkMin);
+    e = getenv("RIMDROID_TEX_SHRINK_BOTH_SIDES");
+    g_shrinkBothSides = e && e[0] == '1';
+    MLOG("texture shrink %s, from %u texels on %s", g_shrinkOn ? "on" : "off", g_shrinkMin,
+         g_shrinkBothSides ? "both sides" : "a side");
 }
 
 static int is_block_compressed(VkFormat f) {
@@ -1143,7 +1149,7 @@ static int shrinkable(const VkImageCreateInfo* info) {
         && !(info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                             | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
         && !(info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
-        && (info->extent.width >= g_shrinkMin || info->extent.height >= g_shrinkMin);
+        && rd_tex_shrinkable_size(info->extent.width, info->extent.height, g_shrinkMin, g_shrinkBothSides);
 }
 
 // Images the driver might back itself (lazily allocated, sparse) or that are simply huge: logged

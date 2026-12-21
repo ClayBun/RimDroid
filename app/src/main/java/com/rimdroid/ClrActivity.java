@@ -13,8 +13,10 @@ import com.rimdroid.game.DotnetEngine;
 import com.rimdroid.game.GameInstance;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.RandomAccessFile;
 import java.util.List;
+import java.util.Map;
 
 /**
  * RimWorld 1.7 on .NET (experimental): runs the game's RimWorld.dll on the stock .NET 10 runtime for
@@ -306,6 +308,11 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
         text.setText("RimWorld 1.7 on .NET (experimental)\n" + gi.getGamePath() + "\n\n");
         if (started) { tail(); return; }
         started = true;
+        // One log per launch: truncate here, then everyone appends — libclrhost (fopen "a"), this
+        // activity's launch line and the startup hook's [RimDroid] lines (RIMDROID_HOOK_LOG).
+        // Append mode everywhere is what keeps those writers from overwriting each other.
+        try (FileOutputStream ignored = new FileOutputStream(logFile, false)) {}
+        catch (Exception ignored) {}
         new Thread(() -> run(gi), "rd-clr").start();
         tail();
     }
@@ -344,13 +351,32 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
             // Texture compression tier (Settings → Video), on this engine the smallest texture side
             // that libvulkan.so's shrink takes (see vulkan_wrapper.c): No = only the giants, the
             // 8192 atlas pages and such; Low = the 1024 sprites too; Ultra low = from 512.
+            // Low-RAM mode (Settings, opt-in) goes further, from 256, but then only textures at
+            // least 256 on BOTH sides: a long thin strip (a UI atlas row, a sky gradient) halved
+            // on its short side is where shrink artefacts show first, and it saves little.
             int tier = gi.settings().getTexTier();
+            boolean lowRam = gi.settings().isLowRamMode();
             android.system.Os.setenv("RIMDROID_TEX_SHRINK", "1", true);
             // Text size (Settings, 120 % by default; libimgui.so, see imgui_brutal.h): at phone size the
             // game's text was too small to read; windows and boxes keep their size.
             android.system.Os.setenv("RIMDROID_TEXT_SCALE", String.valueOf(gi.settings().getTextScale() / 100f), true);
-            android.system.Os.setenv("RIMDROID_TEX_SHRINK_MIN", tier == com.rimdroid.InstanceSettings.TEX_ULTRA ? "512"
-                    : tier == com.rimdroid.InstanceSettings.TEX_LOW ? "1024" : "2048", true);
+            android.system.Os.setenv("RIMDROID_TEX_SHRINK_MIN",
+                    String.valueOf(ClrLaunchEnv.texShrinkMin(tier, lowRam)), true);
+            if (lowRam) android.system.Os.setenv("RIMDROID_TEX_SHRINK_BOTH_SIDES", "1", true);
+            else android.system.Os.unsetenv("RIMDROID_TEX_SHRINK_BOTH_SIDES");
+            // Low-RAM mode's GC half (ClrLaunchEnv has the reasoning): return heap memory to the
+            // OS sooner and cap the managed heap at a share of physical RAM, so a 4 GB phone
+            // spends its memory on textures/native code instead of a lazy GC heap. Must be set
+            // before coreclr_initialize (runClr below); unset when off so nothing leaks between
+            // launches in this process.
+            if (lowRam) {
+                android.system.Os.setenv("DOTNET_GCConserveMemory", ClrLaunchEnv.GC_CONSERVE_MEMORY, true);
+                android.system.Os.setenv("DOTNET_GCHeapHardLimitPercent",
+                        ClrLaunchEnv.GC_HEAP_HARD_LIMIT_PERCENT, true);
+            } else {
+                android.system.Os.unsetenv("DOTNET_GCConserveMemory");
+                android.system.Os.unsetenv("DOTNET_GCHeapHardLimitPercent");
+            }
             // Frame-rate cap (Settings -> Frame rate): libvulkan.so paces vkQueuePresentKHR to it
             // (vulkan_wrapper.c). Telling the game the cap is the display refresh rate (above) is
             // not enough on 1.7.5013+: Waylith paces from the real vsync, so FPS ran past the cap.
@@ -360,6 +386,25 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
             // GPUs without BC textures: libvulkan.so re-encodes them to ETC2/EAC; DotnetEngine has
             // turned the engine's GPU encoder off for it (propertiesFor, above).
             if (DotnetEngine.bcConversion(gi)) android.system.Os.setenv("RIMDROID_BC_CONVERT", "1", true);
+            else android.system.Os.unsetenv("RIMDROID_BC_CONVERT");
+            // Where the startup hook writes its [RimDroid] diagnostics. Console.WriteLine does not
+            // reach dotnet.log on Android (it goes to logcat), so the hook appends to this file
+            // itself; without it a report's dotnet.log cannot even show the hook ran.
+            android.system.Os.setenv("RIMDROID_HOOK_LOG", logFile.getAbsolutePath(), true);
+            // The instance's own env field (Settings → Advanced), applied last as on the other
+            // engines, so a test can override any default above (GC values, shrink, cap, hook
+            // log) without a rebuild. This path ignored the field entirely before.
+            for (Map.Entry<String, String> e : ClrLaunchEnv.parseEnvVars(gi.settings().getEnvVars()).entrySet())
+                android.system.Os.setenv(e.getKey(), e.getValue(), true);
+            // The effective values, in logcat and at the top of dotnet.log, so a report shows
+            // exactly what this launch ran with (including env-field overrides).
+            String launchLine = "[RimDroid] launch: low-ram " + (lowRam ? "on" : "off")
+                    + ", tex tier " + tier + ", tex shrink min " + envOr("RIMDROID_TEX_SHRINK_MIN", "?")
+                    + ", GC conserve " + envOr("DOTNET_GCConserveMemory", "default")
+                    + ", GC heap limit " + envOr("DOTNET_GCHeapHardLimitPercent", "default") + "%"
+                    + ", fps cap " + envOr("RIMDROID_FPS_CAP", "0");
+            Log.i(TAG, launchLine);
+            appendLogLine(launchLine);
             DotnetEngine.defaultUiScale(gi, gi.settings(), renderW, renderH);
             // The 1.6 built-in mod is no use on 1.7 (see BuiltinControllerUiMod.install): off if on.
             com.rimdroid.BuiltinControllerUiMod.setActive(new File(gamePath), false);
@@ -375,6 +420,18 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
     }
 
     private void append(String s) { ui.post(() -> text.append(s)); }
+
+    private static String envOr(String key, String fallback) {
+        String v = android.system.Os.getenv(key);
+        return v != null && !v.isEmpty() ? v : fallback;
+    }
+
+    /** One line into dotnet.log (append; libclrhost and the hook append there too). */
+    private void appendLogLine(String line) {
+        try (FileOutputStream out = new FileOutputStream(logFile, true)) {
+            out.write((line + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
 
     // Back is Escape, as on a PC: the game's menu (quitting is there), not an instant close.
     @Override public void onBackPressed() { ClrInput.tapKey(ClrInput.ESCAPE); }
