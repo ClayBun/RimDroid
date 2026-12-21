@@ -113,6 +113,10 @@ jobs:
           SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
           APK: app/build/outputs/apk/release/rimdroid-release-${{ steps.app_version.outputs.name }}.apk
         run: |
+          if [ -z "$SIGNING_KEY_BASE64" ]; then
+            echo "No signing secrets configured (fork build); skipping release signing."
+            exit 0
+          fi
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           KEY="$RUNNER_TEMP/release.p12"
           echo "$SIGNING_KEY_BASE64" | base64 -d > "$KEY"
