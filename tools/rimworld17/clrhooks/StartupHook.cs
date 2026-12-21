@@ -48,7 +48,9 @@ internal static class StartupHook
         AppDomain.CurrentDomain.AssemblyResolve += OnAssemblyResolve;
         foreach (Assembly a in AppDomain.CurrentDomain.GetAssemblies()) TryBindPlacing(a);
         try { rd_set_placing_query(pollPlacingRef); } catch { }
-        Log(4, "ready: " + redirects.Count + " assembly redirects");
+        // Say, not Log: dotnet.log is what a bug report carries, and a report whose dotnet.log held
+        // only "coreclr_initialize -> 0x00000000" could not even show the hook had run (2026-12-21).
+        Say(4, "ready: " + redirects.Count + " assembly redirects");
         StartAndroidHost();   // 1.7.5013+ only; returns at once on older builds
     }
 
@@ -70,31 +72,170 @@ internal static class StartupHook
 
     static void StartAndroidHost()
     {
-        Type host = Type.GetType("Waylith.Windowing.Backends.Android.AndroidHost, Waylith.Windowing", false);
-        if (host == null) return;   // 1.7.5005 and older: GLFW (libglfw.so)
-        MethodInfo init = host.GetMethod("Initialize", BindingFlags.Public | BindingFlags.Static, null,
-            new[] { typeof(IntPtr), typeof(Func<int>) }, null);
+        bool windowingPresent;
+        string problem;
+        Type host = FindAndroidHost(out windowingPresent, out problem);
+        if (host == null)
+        {
+            // 1.7.5005 and older ship no Waylith.Windowing and open their window through GLFW
+            // (libglfw.so): nothing to set up, and nothing to say. But a game folder that DOES
+            // carry the windowing library and still yields no AndroidHost is a 5013+ build this
+            // RimDroid cannot start (the type moved, the assembly will not load, or the instance
+            // mixes files from two game builds). That used to return silently too, so the game
+            // ran Main uninitialised and died with "AndroidHost.Initialize has not been called"
+            // and a dotnet.log with no clue in it (report, 2026-12-21, RimWorld 1.7.5021).
+            if (windowingPresent)
+                Say(6, "AndroidHost not found (" + problem + "); the game will not get a window. "
+                    + "The instance's game files may mix two RimWorld builds, or this build is newer than RimDroid knows: "
+                    + "update RimDroid, or update/repair the game in the instance.");
+            return;
+        }
+        string signatures;
+        MethodInfo init = FindInitialize(host, out signatures);
         MethodInfo main = Assembly.GetEntryAssembly()?.EntryPoint;
         if (init == null || main == null)
         {
-            Say(6, "AndroidHost: " + (init == null ? "no Initialize(IntPtr, Func<int>)" : "no entry point") + "; the game will not get a window");
+            Say(6, "AndroidHost (" + host.AssemblyQualifiedName + "): "
+                + (init == null ? "no usable Initialize; found: " + signatures : "no entry point")
+                + "; the game will not get a window");
             return;
         }
         string[] all = Environment.GetCommandLineArgs();
         string[] args = all.Length > 1 ? all[1..] : Array.Empty<string>();
         try
         {
-            init.Invoke(null, new object[] { rd_clr_jni_env(), (Func<int>)(() => RunMain(main, args)) });
+            init.Invoke(null, InitializeArgs(init, () => RunMain(main, args)));
         }
         catch (Exception e)
         {
             Say(6, "AndroidHost.Initialize failed: " + (e.InnerException ?? e));
             return;
         }
-        Say(4, "AndroidHost initialised; the game starts on its thread once the activity is created");
+        Say(4, "AndroidHost initialised (" + host.FullName + "); the game starts on its thread once the activity is created");
         StartPlacingPump(host);
         rd_clr_waylith_ready();
         System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);
+    }
+
+    // The AndroidHost type, wherever this game build keeps it. The known name first (5013-5028);
+    // if that misses, the windowing assemblies in the game folder are loaded by path and searched
+    // for a type called AndroidHost, so a namespace or assembly rename in a newer build still
+    // starts, and a load failure is reported instead of swallowed by Type.GetType(..., false).
+    // The search only runs when the known name misses, so a normal start pays nothing for it.
+    // windowingPresent says the game folder carries the windowing library at all (5013+), which
+    // is what separates "old build, GLFW" from "new build we cannot start".
+    static Type FindAndroidHost(out bool windowingPresent, out string problem)
+    {
+        windowingPresent = false;
+        problem = null;
+        try
+        {
+            Type known = Type.GetType("Waylith.Windowing.Backends.Android.AndroidHost, Waylith.Windowing", true);
+            if (known != null) { windowingPresent = true; return known; }
+        }
+        catch (Exception e) { problem = e.GetType().Name + ": " + e.Message; }
+
+        var candidates = new List<Assembly>();
+        foreach (Assembly a in AppDomain.CurrentDomain.GetAssemblies())
+            if (!a.IsDynamic && a.GetName().Name != null
+                    && a.GetName().Name.StartsWith("Waylith", StringComparison.OrdinalIgnoreCase))
+                candidates.Add(a);
+        string dir = AppContext.BaseDirectory;
+        foreach (string file in new[] { "Waylith.Windowing.dll", "Waylith.dll" })
+        {
+            string path = Path.Combine(dir, file);
+            if (!File.Exists(path)) continue;
+            if (file == "Waylith.Windowing.dll") windowingPresent = true;
+            bool already = false;
+            foreach (Assembly a in candidates)
+                if (string.Equals(a.Location, path, StringComparison.OrdinalIgnoreCase)) already = true;
+            if (already) continue;
+            try { candidates.Add(AssemblyLoadContext.Default.LoadFromAssemblyPath(path)); }
+            catch (Exception e) { problem = file + " will not load: " + e.GetType().Name + ": " + e.Message; }
+        }
+
+        Type fallback = null;
+        foreach (Assembly a in candidates)
+        {
+            foreach (Type t in TypesOf(a, ref problem))
+            {
+                if (t.Name == "AndroidBackend") windowingPresent = true;
+                if (t.Name != "AndroidHost") continue;
+                string ignored;
+                if (FindInitialize(t, out ignored) != null) return t;
+                if (fallback == null) fallback = t;
+            }
+        }
+        if (fallback != null) { windowingPresent = true; return fallback; }
+        if (problem == null) problem = "no AndroidHost type in the windowing assemblies";
+        return null;
+    }
+
+    // An assembly's types, keeping the ones that load when some do not (a mixed instance can
+    // leave a type's base class or interface in a file that is no longer there).
+    static Type[] TypesOf(Assembly a, ref string problem)
+    {
+        try { return a.GetTypes(); }
+        catch (ReflectionTypeLoadException e)
+        {
+            if (problem == null && e.LoaderExceptions != null)
+                foreach (Exception le in e.LoaderExceptions)
+                    if (le != null) { problem = a.GetName().Name + ": " + le.GetType().Name + ": " + le.Message; break; }
+            var types = new List<Type>();
+            foreach (Type t in e.Types) if (t != null) types.Add(t);
+            return types.ToArray();
+        }
+        catch (Exception e)
+        {
+            if (problem == null) problem = a.GetName().Name + ": " + e.GetType().Name + ": " + e.Message;
+            return Array.Empty<Type>();
+        }
+    }
+
+    // AndroidHost.Initialize: the known signature first, then any static Initialize taking the
+    // JNIEnv and a delegate that runs Main and returns its exit code (a newer build may make it
+    // internal, rename the delegate type, or add a parameter with a default). signatures lists
+    // what was found, for the log when none of them is usable.
+    static MethodInfo FindInitialize(Type host, out string signatures)
+    {
+        MethodInfo exact = host.GetMethod("Initialize", BindingFlags.Public | BindingFlags.Static, null,
+            new[] { typeof(IntPtr), typeof(Func<int>) }, null);
+        var found = new List<string>();
+        MethodInfo usable = exact;
+        foreach (MethodInfo m in host.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+        {
+            if (m.Name != "Initialize") continue;
+            ParameterInfo[] ps = m.GetParameters();
+            var names = new List<string>();
+            foreach (ParameterInfo p in ps) names.Add(p.ParameterType.Name);
+            found.Add("Initialize(" + string.Join(", ", names) + ")");
+            if (usable == null && ps.Length >= 2 && ps[0].ParameterType == typeof(IntPtr)
+                    && IsMainDelegate(ps[1].ParameterType))
+                usable = m;
+        }
+        signatures = found.Count > 0 ? string.Join("; ", found) : "no Initialize method at all";
+        return usable;
+    }
+
+    static bool IsMainDelegate(Type t)
+    {
+        if (!typeof(Delegate).IsAssignableFrom(t)) return false;
+        MethodInfo invoke = t.GetMethod("Invoke");
+        return invoke != null && invoke.ReturnType == typeof(int) && invoke.GetParameters().Length == 0;
+    }
+
+    static object[] InitializeArgs(MethodInfo init, Func<int> main)
+    {
+        ParameterInfo[] ps = init.GetParameters();
+        var args = new object[ps.Length];
+        args[0] = rd_clr_jni_env();
+        args[1] = ps[1].ParameterType == typeof(Func<int>)
+            ? (object)main
+            : Delegate.CreateDelegate(ps[1].ParameterType, main.Target, main.Method);
+        for (int i = 2; i < ps.Length; i++)
+            args[i] = ps[i].HasDefaultValue ? ps[i].DefaultValue
+                : ps[i].ParameterType.IsValueType ? Activator.CreateInstance(ps[i].ParameterType) : null;
+        return args;
     }
 
     // ClrActivity's one-finger building reads what is being placed (PollPlacing, below). Up to 1.7.5005
@@ -110,9 +251,15 @@ internal static class StartupHook
     static void StartPlacingPump(Type host)
     {
         Type platform = host.Assembly.GetType("Waylith.Windowing.Backends.Android.AndroidPlatform");
+        if (platform == null)
+        {
+            string ignored = null;
+            foreach (Type pt in TypesOf(host.Assembly, ref ignored))
+                if (pt.Name == "AndroidPlatform") { platform = pt; break; }
+        }
         Type action = platform != null ? typeof(Action<>).MakeGenericType(platform) : null;
         MethodInfo post = action != null
-            ? host.GetMethod("Post", BindingFlags.NonPublic | BindingFlags.Static, null, new[] { action }, null)
+            ? host.GetMethod("Post", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, new[] { action }, null)
             : null;
         if (post == null) { Say(5, "AndroidHost.Post not found: one-finger building stays off"); return; }
         Delegate poll = Delegate.CreateDelegate(action,
@@ -162,7 +309,7 @@ internal static class StartupHook
     static void Say(int priority, string text)
     {
         Log(priority, text);
-        try { Console.WriteLine("[RimDroid] " + text); } catch { }
+        try { Console.WriteLine("[RimDroid] " + text); Console.Out.Flush(); } catch { }
     }
 
     // ---- assemblies -----------------------------------------------------------------------------
