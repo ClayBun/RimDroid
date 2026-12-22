@@ -9,6 +9,7 @@
 // engine fetches every other function through the vkGetInstanceProcAddr exported here.
 #include <android/log.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -104,12 +105,12 @@ static void fps_cap_pace(void) {
         LOGI("FPS cap %s (RIMDROID_FPS_CAP=%s)", g_fps_pacer.interval_ns ? "enforced at present" : "off",
              e ? e : "(unset)");
     }
-    uint64_t deadline = rd_fps_pace(&g_fps_pacer, fps_now_ns());
+    uint64_t deadline = g_fps_pacer.interval_ns ? rd_fps_pace(&g_fps_pacer, fps_now_ns()) : 0;
+    pthread_mutex_unlock(&g_fps_pacer_lock);
     if (deadline) {
         struct timespec ts = { (time_t)(deadline / 1000000000ull), (long)(deadline % 1000000000ull) };
-        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) != 0) { /* EINTR: sleep on */ }
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) { /* signal: sleep on */ }
     }
-    pthread_mutex_unlock(&g_fps_pacer_lock);
 }
 
 static VkResult VKAPI_CALL present_wrap(VkQueue q, const VkPresentInfoKHR* info) {
