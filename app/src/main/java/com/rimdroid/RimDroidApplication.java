@@ -17,10 +17,17 @@ public class RimDroidApplication extends Application {
     public void onCreate() {
         super.onCreate();
         APP = this;
+        // Init the diagnostic sink before the crash logger so even early startup crashes land
+        // in the unified log; verbose preference is applied right after prefs load.
+        DiagLog.init(this, false);
+        DiagLog.applyEnv(this, false);
         installCrashLogger();          // FIRST — so even early-startup crashes get recorded
         installFullBouncyCastle();
         AppStorage.init(this);
         LauncherPreferences.init(this);
+        boolean diagVerbose = LauncherPreferences.requireSingleton().isDiagVerbose();
+        DiagLog.setVerbose(diagVerbose);
+        DiagLog.applyEnv(this, diagVerbose);
         // Fix up any already-installed 1.6 instances whose UnityPlayer.so is a known-bad build
         // (see RimWorldInstanceSetup / memory unityplayer_4871_swap). Off the UI thread: this
         // hashes a ~33MB file per instance. Game-fix reference assets (e.g. the known-good
@@ -94,6 +101,7 @@ public class RimDroidApplication extends Application {
                 ex.printStackTrace(w);
                 w.println();
             } catch (Throwable ignored) { /* never make crash-logging itself crash */ }
+            DiagLog.fatal("CRASH", "Uncaught exception on thread '" + thread.getName() + "'", ex);
             Log.e("RimDroid", "Uncaught exception on thread '" + thread.getName() + "'", ex);
             if (prev != null) prev.uncaughtException(thread, ex);   // keep default crash behaviour
         });

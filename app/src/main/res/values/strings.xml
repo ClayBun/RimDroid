@@ -460,7 +460,9 @@
     <string name="bug_report_no_email_text">Save the report to a file, then send it from any device to this address. Attach the file and write a few words about what happened.</string>
     <string name="bug_report_copy">Copy</string>
     <string name="bug_report_copied">Address copied</string>
-    <string name="bug_report_save_file">Save report to a file</string>
+    <string name="bug_report_save_file">Export Diagnostics (ZIP)</string>
+    <string name="diag_verbose_label">Verbose diagnostic logging</string>
+    <string name="diag_verbose_hint">Includes extra debug events (Vulkan driver lookups, shader/BC diagnostics). Slightly larger logs; leave off for normal play.</string>
     <string name="bug_report_saved">Report saved</string>
     <string name="bug_report_save_failed">Could not save the report: %1$s</string>
     <string name="bug_report_no_mail_use_file">No email app found on this device. Save the report to a file and send it from another device.</string>

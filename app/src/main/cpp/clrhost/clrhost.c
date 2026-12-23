@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "../diag_log.h"
 
 #define TAG "RimDroid/clr"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
@@ -30,6 +31,11 @@ static pthread_mutex_t g_log_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void log_line(int prio, const char* line) {
     __android_log_write(prio, TAG, line);
+    char lvl = prio >= ANDROID_LOG_FATAL ? 'F'
+             : prio >= ANDROID_LOG_ERROR ? 'E'
+             : prio >= ANDROID_LOG_WARN  ? 'W'
+             : prio <= ANDROID_LOG_DEBUG ? 'D' : 'I';
+    rd_diag_log(lvl, "CLR", "%s", line);
     pthread_mutex_lock(&g_log_lock);
     if (g_log) { fputs(line, g_log); fputc('\n', g_log); fflush(g_log); }
     pthread_mutex_unlock(&g_log_lock);
@@ -117,6 +123,8 @@ Java_com_rimdroid_ClrActivity_runClr(JNIEnv* env, jclass clazz, jstring jCoreclr
     // and the startup hook (RIMDROID_HOOK_LOG) all append to it. A "w" stream keeps its own
     // offset and would overwrite lines the others appended after it.
     g_log = fopen(logFile, "a");
+    /* Do NOT intercept SIGSEGV: CoreCLR uses SIGSEGV for managed null-ref checks and GC traps. */
+    rd_diag_install_crash_handler("CLR", 0);
     redirect_std();
     {   // The game's folder is the working directory, as on a PC (Data/, Mods/, steam_appid.txt).
         char dir[1024];

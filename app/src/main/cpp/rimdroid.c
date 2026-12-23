@@ -1083,6 +1083,7 @@ static void rimdroid_atexit_handler(void) {
 }
 
 static void handle_abort(int sig) {
+    rd_diag_record_crash("NATIVE", SIGABRT, 0, 0, 0, 0, 0);
     LOGE("SIGABRT received");
     signal(SIGABRT, SIG_DFL);
     raise(SIGABRT);
@@ -1094,10 +1095,20 @@ static void handle_abort(int sig) {
 
 static void handle_fatal_signal(int sig, siginfo_t* info, void* ctx) {
     void* pc = NULL;
+    unsigned long lr = 0, sp = 0;
     if (ctx) {
         ucontext_t* uc = (ucontext_t*)ctx;
         pc = (void*)uc->uc_mcontext.pc;   // arm64 program counter
+#if defined(__aarch64__)
+        lr = (unsigned long)uc->uc_mcontext.regs[30];
+        sp = (unsigned long)uc->uc_mcontext.sp;
+#endif
     }
+    // Record synchronously to the unified diagnostic sink (as well as the game log
+    // below): this handler exits the process and the async queue would not flush.
+    rd_diag_record_crash("NATIVE", sig, info ? info->si_code : 0,
+                         info ? (uint64_t)(uintptr_t)info->si_addr : 0,
+                         (uint64_t)(uintptr_t)pc, (uint64_t)lr, (uint64_t)sp);
     // NOTE: do NOT call dladdr() here — it takes the linker lock, which the
     // crashing Vulkan loader (mid dlopen/dlsym) may already hold → deadlock/hang.
     // Instead dump /proc/self/maps via raw async-signal-safe syscalls so the PC
@@ -1395,6 +1406,7 @@ void rimdroid_start_game(const char* game_dir_path,
                          int argc,
                          const char** argv) {
 
+    rd_diag_reload_config();
     signal(SIGABRT, handle_abort);
     atexit(rimdroid_atexit_handler);
 
@@ -1460,6 +1472,7 @@ void rimdroid_start_game(const char* game_dir_path,
     sa_fatal.sa_flags = SA_SIGINFO;
     sigaction(SIGILL, &sa_fatal, NULL);
     sigaction(SIGBUS, &sa_fatal, NULL);
+    sigaction(SIGFPE, &sa_fatal, NULL);
 
     LOGI("Starting RimWorldLinux via box64...");
 
@@ -1762,6 +1775,7 @@ int rimdroid_run_standalone(const char* game_dir_path,
                             const char* library_dir_path,
                             int argc,
                             const char** argv) {
+    rd_diag_reload_config();
     signal(SIGABRT, handle_abort);
     atexit(rimdroid_atexit_handler);
 
@@ -1843,6 +1857,7 @@ int rimdroid_run_standalone(const char* game_dir_path,
     sa_fatal.sa_flags = SA_SIGINFO;
     sigaction(SIGILL, &sa_fatal, NULL);
     sigaction(SIGBUS, &sa_fatal, NULL);
+    sigaction(SIGFPE, &sa_fatal, NULL);
     sigaction(SIGSEGV, &sa_fatal, NULL);
 
     // Milestone 1c — give the renderer a real render target WITHOUT the Activity's

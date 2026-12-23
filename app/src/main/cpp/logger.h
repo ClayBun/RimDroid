@@ -2,6 +2,7 @@
 #pragma once
 #include <android/log.h>
 #include <stdio.h>
+#include "diag_log.h"
 
 #ifndef LOG_TAG
 #define LOG_TAG "rimdroid"
@@ -19,12 +20,15 @@ extern FILE* g_rimdroid_log_file;  // defined in rimdroid.c
 #define LOGI(...) do { \
     __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__); \
     _LOG_TO_FILE(__VA_ARGS__); \
+    rd_diag_log('I', LOG_TAG, __VA_ARGS__); \
 } while(0)
 #define LOGW(...) do { \
     __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__); \
     _LOG_TO_FILE(__VA_ARGS__); \
+    rd_diag_log('W', LOG_TAG, __VA_ARGS__); \
 } while(0)
 #define LOGE(...) do { \
     __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__); \
     _LOG_TO_FILE(__VA_ARGS__); \
+    rd_diag_log('E', LOG_TAG, __VA_ARGS__); \
 } while(0)

@@ -46,6 +46,7 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
     @SuppressWarnings("unused")
     static void onWaylithReady() {
         markEngineReady();
+        DiagLog.i("CLR", "Waylith Android backend ready");
         Log.i(TAG, "Waylith Android backend ready");
         ClrActivity a = current;
         if (a != null) a.ui.post(a::startWaylith);
@@ -83,6 +84,7 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
     }
     @Override public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        DiagLog.w("LIFECYCLE", "onTrimMemory level=" + level);
         if (waylithCreated) nativeTrimMemory(level);
     }
 
@@ -391,6 +393,12 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
             // reach dotnet.log on Android (it goes to logcat), so the hook appends to this file
             // itself; without it a report's dotnet.log cannot even show the hook ran.
             android.system.Os.setenv("RIMDROID_HOOK_LOG", logFile.getAbsolutePath(), true);
+            // Unified diagnostic sink (shared session ID, timestamp, severity, rotation, verbose flag).
+            boolean diagVerbose = LauncherPreferences.getSingleton() != null
+                    && LauncherPreferences.getSingleton().isDiagVerbose();
+            DiagLog.init(this, diagVerbose);
+            String sid = DiagLog.startNewSession("clr:" + gi.getName());
+            DiagLog.applyEnv(this, diagVerbose);
             // The instance's own env field (Settings → Advanced), applied last as on the other
             // engines, so a test can override any default above (GC values, shrink, cap, hook
             // log) without a rebuild. This path ignored the field entirely before.
@@ -398,12 +406,15 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
                 android.system.Os.setenv(e.getKey(), e.getValue(), true);
             // The effective values, in logcat and at the top of dotnet.log, so a report shows
             // exactly what this launch ran with (including env-field overrides).
-            String launchLine = "[RimDroid] launch: low-ram " + (lowRam ? "on" : "off")
+            String launchLine = "[RimDroid] launch: sid=" + sid
+                    + ", low-ram " + (lowRam ? "on" : "off")
                     + ", tex tier " + tier + ", tex shrink min " + envOr("RIMDROID_TEX_SHRINK_MIN", "?")
                     + ", GC conserve " + envOr("DOTNET_GCConserveMemory", "default")
                     + ", GC heap limit " + envOr("DOTNET_GCHeapHardLimitPercent", "default") + "%"
-                    + ", fps cap " + envOr("RIMDROID_FPS_CAP", "0");
+                    + ", fps cap " + envOr("RIMDROID_FPS_CAP", "0")
+                    + ", diag verbose " + envOr("RIMDROID_DIAG_VERBOSE", "0");
             Log.i(TAG, launchLine);
+            DiagLog.i("CLR", launchLine);
             appendLogLine(launchLine);
             DotnetEngine.defaultUiScale(gi, gi.settings(), renderW, renderH);
             // The 1.6 built-in mod is no use on 1.7 (see BuiltinControllerUiMod.install): off if on.
@@ -415,6 +426,7 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
             append("\n=== finished: " + code + " ===\n");
         } catch (Throwable t) {
             Log.e(TAG, "start failed", t);
+            DiagLog.fatal("CLR", "start failed", t);
             append("\n=== could not start: " + t + " ===\n");
         }
     }

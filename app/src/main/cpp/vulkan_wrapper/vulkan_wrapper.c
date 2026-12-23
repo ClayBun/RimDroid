@@ -22,9 +22,10 @@
 
 #include "fps_pacer.h"
 #include "tex_shrink.h"
+#include "../diag_log.h"
 
 #define API __attribute__((visibility("default")))
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkwrap", __VA_ARGS__)
+#define LOGI(...) do { __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkwrap", __VA_ARGS__); rd_diag_log('I', "VK", __VA_ARGS__); } while (0)
 // Pipeline diagnosis (2026-10-17), defined further down with the rest of it.
 __attribute__((format(printf, 1, 2))) static void PDIAG(const char* fmt, ...);
 __attribute__((format(printf, 3, 4))) static void pd_app(char* buf, int* m, const char* fmt, ...);
@@ -213,6 +214,7 @@ static void BCDIAG(const char* fmt, ...) {
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkbcdiag", "%s", line);
+    rd_diag_log(strstr(line, "result -") ? 'E' : 'D', "VK_BC", "%s", line);
     pthread_mutex_lock(&g_bcDiagFileMu);
     if (!g_bcDiagFile) {
         const char* home = getenv("HOME");
@@ -351,7 +353,20 @@ static VkResult VKAPI_CALL createdevice_wrap(VkPhysicalDevice pd, const VkDevice
 // The system counted 4.5 GB of GPU memory for the game, VMA (libvma.so) only 2.1 GB of it, and 2.6 GB
 // were there before VMA held 0.4 GB. Counted here: every vkAllocateMemory (VMA's blocks and anything
 // the engine allocates itself), descriptor pools as they are asked for, pipelines. RimDroid/vkmem.
-#define MLOG(...) __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkmem", __VA_ARGS__)
+// Classified into the unified diagnostics: failures are always kept, bulky memory/pool
+// detail is verbose-only (normal mode keeps the log small and the queue cheap).
+__attribute__((format(printf, 1, 2))) static void vkmem_log(const char* fmt, ...) {
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkmem", "%s", line);
+    int is_err = strstr(line, "failed") != NULL || strstr(line, "FAILED") != NULL
+              || strstr(line, "NOT valid") != NULL || strstr(line, "OUT OF SETS") != NULL;
+    rd_diag_log(is_err ? 'E' : 'D', "VK_MEM", "%s", line);
+}
+#define MLOG(...) vkmem_log(__VA_ARGS__)
 #define SLOTS 65536
 #define TOMB (~0ULL)
 static PFN_vkAllocateMemory g_allocMem;
@@ -1725,6 +1740,12 @@ static void PDIAG(const char* fmt, ...) {
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkpipe", "%s", line);
+    {
+        int is_err = strstr(line, "-> -") || strstr(line, "FAILED") || strstr(line, "NOT valid");
+        int is_key = strncmp(line, "device '", 8) == 0 || strncmp(line, "features:", 9) == 0
+                  || strncmp(line, "vkCreateDevice:", 15) == 0 || strstr(line, "using ") != NULL;
+        rd_diag_log(is_err ? 'E' : is_key ? 'I' : 'D', "VK_PIPE", "%s", line);
+    }
     pthread_mutex_lock(&g_pdiagMu);
     if (!g_pdiagFile) {
         const char* home = getenv("HOME");

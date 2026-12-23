@@ -78,6 +78,8 @@ public final class ReportSummary {
         sb.append("RimDroid : ").append(BuildConfig.VERSION_NAME).append(" (").append(BuildConfig.VERSION_CODE)
                 .append(BuildConfig.DEBUG ? ", debug build" : "").append(")\n");
         sb.append("Signed   : ").append(signature(ctx)).append('\n');
+        sb.append("Session  : ").append(DiagLog.getSessionId())
+          .append(" (diag verbose ").append(DiagLog.isVerbose() ? "ON" : "off").append(")\n");
         if (gi != null) {
             try { sb.append(instanceLines(gi, gamePath)); }
             catch (Throwable t) { sb.append("Instance : ").append(gi.getName()).append(" (settings unreadable: ").append(t).append(")\n"); }
@@ -133,7 +135,8 @@ public final class ReportSummary {
         if (waylith) sb.append(", text ").append(s.getTextScale()).append(" %");
         sb.append('\n');
         String env = s.getEnvVars();
-        if (env != null && !env.trim().isEmpty()) sb.append("Env vars : ").append(env.trim()).append('\n');
+        if (env != null && !env.trim().isEmpty())
+            sb.append("Env vars : ").append(LogRedactor.redactEnvList(env)).append('\n');
         List<String> active = com.rimdroid.mods.ModList.activeOrder(gamePath);
         if (active == null) {
             sb.append("Mods     : no ModsConfig.xml yet (the game was never started)\n");

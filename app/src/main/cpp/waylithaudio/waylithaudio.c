@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "../diag_log.h"
 
 #define STB_VORBIS_HEADER_ONLY
 #include "miniaudio/stb_vorbis.c"
@@ -32,8 +33,8 @@
 #include "miniaudio/stb_vorbis.c"
 
 #define API __attribute__((visibility("default")))
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RimDroid/audio", __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "RimDroid/audio", __VA_ARGS__)
+#define LOGI(...) do { __android_log_print(ANDROID_LOG_INFO, "RimDroid/audio", __VA_ARGS__); rd_diag_log('I', "AUDIO", __VA_ARGS__); } while (0)
+#define LOGW(...) do { __android_log_print(ANDROID_LOG_WARN, "RimDroid/audio", __VA_ARGS__); rd_diag_log('W', "AUDIO", __VA_ARGS__); } while (0)
 
 #define WA_UNSUPPORTED (-3)   // Voice.Ok() takes 0 and -3 as success
 

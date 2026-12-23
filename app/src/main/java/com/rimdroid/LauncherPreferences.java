@@ -296,6 +296,16 @@ public class LauncherPreferences {
         return prefs.getBoolean("debug_mode", false);
     }
 
+    // --- Unified diagnostic logging verbosity (Normal = false, Verbose = true). Default OFF. ---
+
+    public boolean isDiagVerbose() {
+        return prefs.getBoolean("diag_verbose", false);
+    }
+
+    public void setDiagVerbose(boolean v) {
+        prefs.edit().putBoolean("diag_verbose", v).apply();
+    }
+
     // --- Daily update check (GitHub latest release vs installed version) ---
     // The last day (yyyyMMdd) we ATTEMPTED a check — recorded even on failure, so a phone with no
     // internet still only tries once per day. And the latest tag GitHub reported, so the drawer can

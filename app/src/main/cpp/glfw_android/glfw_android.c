@@ -15,10 +15,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "../diag_log.h"
 
 #define TAG "RimDroid/glfw"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#define LOGI(...) do { __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__); rd_diag_log('I', "GLFW", __VA_ARGS__); } while (0)
+#define LOGW(...) do { __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__); rd_diag_log('W', "GLFW", __VA_ARGS__); } while (0)
 #define API __attribute__((visibility("default")))
 
 // ---- GLFW constants used here (glfw3.h 3.4)

@@ -7,6 +7,12 @@ cmake_policy(SET CMP0079 NEW)
 set(CMAKE_C_STANDARD 11)
 
 # ---------------------------------------------------------------------------
+# libdiaglog — unified native diagnostic sink shared by all RimDroid libs
+# ---------------------------------------------------------------------------
+add_library(diaglog SHARED diag_log.c)
+target_link_libraries(diaglog log)
+
+# ---------------------------------------------------------------------------
 # liblinkernsbypass — same as zomdroid, unchanged
 # ---------------------------------------------------------------------------
 add_subdirectory(liblinkernsbypass)
@@ -26,6 +32,7 @@ target_link_libraries(rimdroid
     EGL
     mediandk
     linkernsbypass
+    diaglog
 )
 
 # ---------------------------------------------------------------------------
@@ -132,18 +139,18 @@ target_link_libraries(rimdroidtex
 # The runtime itself (libcoreclr.so...) comes from the runtime pack only in dotnetEngine builds.
 # ---------------------------------------------------------------------------
 add_library(clrhost SHARED clrhost/clrhost.c)
-target_link_libraries(clrhost log dl)
+target_link_libraries(clrhost log dl diaglog)
 
 # libglfw.so — GLFW 3.4's API for RimWorld 1.7 over ClrActivity's surface (window, input, Vulkan
 # surface via VK_KHR_android_surface). Found by .NET before the game's own x86-64 libglfw.so.
 add_library(glfw SHARED glfw_android/glfw_android.c)
-target_link_libraries(glfw android log dl)
+target_link_libraries(glfw android log dl diaglog)
 
 # libwaylithaudio.so — RimWorld 1.7's audio API (wa_*) on miniaudio 0.11.22 (public domain / MIT-0)
 # with stb_vorbis; output through AAudio or OpenSL ES (loaded at run time by miniaudio).
 add_library(waylithaudio SHARED waylithaudio/waylithaudio.c)
 target_compile_options(waylithaudio PRIVATE -O2 -Wno-unused-function -Wno-unused-variable)
-target_link_libraries(waylithaudio log m dl)
+target_link_libraries(waylithaudio log m dl diaglog)
 
 # libvma.so — Vulkan Memory Allocator 3.4.0 (MIT) with its C API, for RimWorld 1.7 (vma/vma.cpp).
 add_library(vma SHARED vma/vma.cpp)
@@ -191,7 +198,7 @@ add_library(vulkan_wrapper SHARED
 )
 set_target_properties(vulkan_wrapper PROPERTIES OUTPUT_NAME "vulkan")
 target_compile_options(vulkan_wrapper PRIVATE -O2 $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions -fno-rtti>)
-target_link_libraries(vulkan_wrapper glfw dl log)   # glfw: rd_frame_tick, the FPS counter
+target_link_libraries(vulkan_wrapper glfw dl log diaglog)   # glfw: rd_frame_tick, the FPS counter
 
 # librdglibc.so — glibc's ABI for the libc calls where bionic differs (__errno_location, sysconf,
 # mmap), for mods' P/Invokes of "libc" on RimWorld 1.7; RimDroidClrHooks sends them here.
@@ -257,6 +264,7 @@ target_compile_definitions(rimdroidlinker PRIVATE DYNAREC ARM64)
 target_link_libraries(rimdroidlinker PRIVATE
     c
     log
+    diaglog
     $<TARGET_OBJECTS:mainobj>
     $<TARGET_OBJECTS:interpreter>
     dynarec

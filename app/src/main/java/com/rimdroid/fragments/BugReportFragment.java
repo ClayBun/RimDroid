@@ -69,6 +69,16 @@ public class BugReportFragment extends Fragment {
         spInstance = v.findViewById(R.id.sp_bug_report_instance);
         btnEmail = v.findViewById(R.id.btn_bug_report_email);
         btnSave = v.findViewById(R.id.btn_bug_report_save);
+        android.widget.Switch swVerbose = v.findViewById(R.id.sw_diag_verbose);
+        com.rimdroid.LauncherPreferences prefs = com.rimdroid.LauncherPreferences.getSingleton();
+        if (swVerbose != null && prefs != null) {
+            swVerbose.setChecked(prefs.isDiagVerbose());
+            swVerbose.setOnCheckedChangeListener((btn, checked) -> {
+                prefs.setDiagVerbose(checked);
+                com.rimdroid.DiagLog.setVerbose(checked);
+                com.rimdroid.DiagLog.applyEnv(v.getContext(), checked);
+            });
+        }
         TextView address = v.findViewById(R.id.tv_bug_report_address);
         address.setText(getString(R.string.bug_report_email));
         v.findViewById(R.id.btn_bug_report_copy).setOnClickListener(x -> {
@@ -113,7 +123,7 @@ public class BugReportFragment extends Fragment {
     private void updateButtons() {
         boolean ok = chosen();
         btnEmail.setEnabled(ok);
-        btnSave.setEnabled(ok && !instances.isEmpty());   // the file is the logs: none without an instance
+        btnSave.setEnabled(ok);   // exports app diagnostics & logcat even when no instance exists
     }
 
     private static String timestamp() {
@@ -133,7 +143,6 @@ public class BugReportFragment extends Fragment {
         GameInstance instance = selected();
         Context app = requireContext().getApplicationContext();
         String stamp = timestamp();
-        if (instance == null) { startEmail(null, null); return; }
         Toast.makeText(app, R.string.bug_report_preparing, Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             Uri attach = null;
@@ -249,7 +258,6 @@ public class BugReportFragment extends Fragment {
 
     private void saveReport(@NonNull Uri uri) {
         GameInstance instance = selected();
-        if (instance == null) return;
         Context app = requireContext().getApplicationContext();
         Toast.makeText(app, R.string.bug_report_preparing, Toast.LENGTH_SHORT).show();
         new Thread(() -> {

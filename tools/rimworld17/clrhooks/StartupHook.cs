@@ -19,6 +19,7 @@
 //  - MonoMod inside Harmony P/Invokes glibc's "libc" (and "libdl.so.2"); Android's libc is bionic.
 //    Those go to librdglibc.so, which translates the few calls whose ABI differs.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -27,7 +28,9 @@ using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 internal static class StartupHook
 {
@@ -43,6 +46,12 @@ internal static class StartupHook
 
     public static void Initialize()
     {
+        try
+        {
+            AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+            System.Threading.Tasks.TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+        }
+        catch { }
         redirects = ParseRedirects(ReadRedirects());
         AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoad;
         AppDomain.CurrentDomain.AssemblyResolve += OnAssemblyResolve;
@@ -314,6 +323,246 @@ internal static class StartupHook
     static readonly object sayGate = new object();
     static string hookLogPath;
     static bool hookLogResolved;
+    static string diagLogPath;
+    static string diagSessionId = "unknown";
+    static volatile bool diagVerbose;
+    static volatile bool diagResolved;
+    const long DiagMaxBytes = 4L * 1024 * 1024;
+    const int DiagMaxFiles = 5;
+    const int DiagMaxQueue = 4096;
+    static readonly ConcurrentQueue<string> diagQueue = new ConcurrentQueue<string>();
+    static readonly Encoding DiagUtf8 = new UTF8Encoding(false);
+    static readonly object diagFileGate = new object();
+    static readonly object diagWorkerGate = new object();
+    static bool diagWorkerStarted;
+    static int diagQueued;
+    static int diagDropped;
+    static readonly Regex DiagKvSecret = new Regex(
+        @"\b((?:[a-z0-9_.-]*?(?:password|passwd|pwd|secret|token|apikey|api_key|auth|bearer|cookie|session_?key|sentry_?key|private_?key|access_?key))[a-z0-9_.-]*)(\s*[=:]\s*)(?:""[^""]*""|'[^']*'|[^\s,;""&]+)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex DiagBearer = new Regex(
+        @"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex DiagEmail = new Regex(
+        @"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        RegexOptions.CultureInvariant);
+
+    static void ResolveDiagEnv()
+    {
+        if (diagResolved) return;
+        try
+        {
+            string dl = Environment.GetEnvironmentVariable("RIMDROID_DIAG_LOG");
+            if (!string.IsNullOrEmpty(dl)) diagLogPath = dl;
+            string sid = Environment.GetEnvironmentVariable("RIMDROID_DIAG_SESSION");
+            if (!string.IsNullOrEmpty(sid)) diagSessionId = sid;
+            string v = Environment.GetEnvironmentVariable("RIMDROID_DIAG_VERBOSE");
+            diagVerbose = v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { }
+        finally { diagResolved = true; }
+    }
+
+    static string Redact(string input)
+    {
+        if (string.IsNullOrEmpty(input)) return input ?? "";
+        try
+        {
+            // Bearer/Basic first: KV matching would otherwise mask only the word and leave the token.
+            string s = DiagBearer.Replace(input, "$1 [REDACTED]");
+            s = DiagKvSecret.Replace(s, "$1$2[REDACTED]");
+            s = DiagEmail.Replace(s, "[REDACTED_EMAIL]");
+            return s;
+        }
+        catch { return "[REDACTED: redaction error]"; }
+    }
+
+    static char PriorityLevel(int priority)
+    {
+        if (priority >= 7) return 'F';
+        if (priority >= 6) return 'E';
+        if (priority >= 5) return 'W';
+        if (priority >= 4) return 'I';
+        if (priority >= 3) return 'D';
+        return 'V';
+    }
+
+    static string BuildDiagLine(char lvl, string module, string text)
+    {
+        string ts = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        string body = Redact((text ?? "").Replace("\r", ""));
+        int pid = Environment.ProcessId;
+        int tid = System.Threading.Thread.CurrentThread.ManagedThreadId;
+        return ts + " | " + lvl + " | sid=" + diagSessionId + " | " + module
+            + " | pid=" + pid + " tid=" + tid + " | " + body + "\n";
+    }
+
+    static void AppendDiagLine(string line)
+    {
+        if (string.IsNullOrEmpty(line) || diagLogPath == null) return;
+        lock (diagFileGate)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(diagLogPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                long size = File.Exists(diagLogPath) ? new FileInfo(diagLogPath).Length : 0;
+                if (size + DiagUtf8.GetByteCount(line) > DiagMaxBytes) RotateDiagLocked();
+                File.AppendAllText(diagLogPath, line, DiagUtf8);
+            }
+            catch { }
+        }
+    }
+
+    static void RotateDiagLocked()
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(diagLogPath);
+            string baseName = Path.GetFileNameWithoutExtension(diagLogPath);
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(baseName)) return;
+            for (int i = DiagMaxFiles - 1; i >= 1; i--)
+            {
+                string src = i == 1 ? diagLogPath : Path.Combine(dir, baseName + "." + (i - 1) + ".log");
+                string dst = Path.Combine(dir, baseName + "." + i + ".log");
+                try { if (File.Exists(dst)) File.Delete(dst); } catch { }
+                try { if (File.Exists(src)) File.Move(src, dst); } catch { }
+            }
+        }
+        catch { }
+    }
+
+    static bool EnsureDiagWorker()
+    {
+        lock (diagWorkerGate)
+        {
+            if (diagWorkerStarted) return true;
+            try
+            {
+                var t = new System.Threading.Thread(DiagWorkerLoop)
+                {
+                    IsBackground = true,
+                    Name = "rd-diag-log",
+                };
+                try { t.Priority = System.Threading.ThreadPriority.BelowNormal; } catch { }
+                t.Start();
+                diagWorkerStarted = true;
+                return true;
+            }
+            catch
+            {
+                diagWorkerStarted = false;
+                return false;
+            }
+        }
+    }
+
+    static void DiagWorkerLoop()
+    {
+        var batch = new StringBuilder(8192);
+        while (true)
+        {
+            try
+            {
+                string line;
+                if (!diagQueue.TryDequeue(out line))
+                {
+                    System.Threading.Thread.Sleep(10);
+                    continue;
+                }
+                System.Threading.Interlocked.Decrement(ref diagQueued);
+                batch.Clear();
+                int dropped = System.Threading.Interlocked.Exchange(ref diagDropped, 0);
+                if (dropped > 0)
+                    batch.Append(BuildDiagLine('W', "DIAG", "dropped " + dropped + " queued diagnostic line(s) (backpressure)"));
+                batch.Append(line);
+                int n = 0;
+                while (n++ < 31 && diagQueue.TryDequeue(out line))
+                {
+                    System.Threading.Interlocked.Decrement(ref diagQueued);
+                    batch.Append(line);
+                }
+                AppendDiagLine(batch.ToString());
+            }
+            catch
+            {
+                try { System.Threading.Thread.Sleep(50); } catch { }
+            }
+        }
+    }
+
+    static void WriteDiag(int priority, string module, string text)
+    {
+        bool counted = false;
+        try
+        {
+            ResolveDiagEnv();
+            if (diagLogPath == null) return;
+            char lvl = PriorityLevel(priority);
+            if ((lvl == 'D' || lvl == 'V') && !diagVerbose) return;
+            if (!EnsureDiagWorker())
+            {
+                System.Threading.Interlocked.Increment(ref diagDropped);
+                return;
+            }
+            string line = BuildDiagLine(lvl, module, text);
+            if (System.Threading.Interlocked.Increment(ref diagQueued) > DiagMaxQueue)
+            {
+                System.Threading.Interlocked.Decrement(ref diagQueued);
+                System.Threading.Interlocked.Increment(ref diagDropped);
+                return;
+            }
+            counted = true;
+            diagQueue.Enqueue(line);
+        }
+        catch
+        {
+            if (counted) System.Threading.Interlocked.Decrement(ref diagQueued);
+            System.Threading.Interlocked.Increment(ref diagDropped);
+        }
+    }
+
+    static void WriteDiagSync(int priority, string module, string text)
+    {
+        try
+        {
+            ResolveDiagEnv();
+            if (diagLogPath == null) return;
+            char lvl = PriorityLevel(priority);
+            if ((lvl == 'D' || lvl == 'V') && !diagVerbose) return;
+            AppendDiagLine(BuildDiagLine(lvl, module, text));
+        }
+        catch { }
+    }
+
+    static void SaySync(int priority, string text)
+    {
+        text = Redact(text);
+        // Write the diagnostic sink before logcat/hook log so an immediate exit cannot lose it.
+        WriteDiagSync(priority, "HOOK", text);
+        try { AndroidLog(priority, Tag, text); } catch { }
+        string line = "[RimDroid] " + text;
+        try { Console.WriteLine(line); Console.Out.Flush(); } catch { }
+        try
+        {
+            string path = HookLogPath();
+            if (path == null) return;
+            lock (sayGate) File.AppendAllText(path, line + "\n");
+        }
+        catch { }
+    }
+
+    static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
+    {
+        string msg = "UnhandledException (terminating=" + e.IsTerminating + "): " + e.ExceptionObject;
+        // Synchronous so the full exception/stack survives an immediate process exit.
+        SaySync(e.IsTerminating ? 7 : 6, msg);
+    }
+
+    static void OnUnobservedTaskException(object sender, System.Threading.Tasks.UnobservedTaskExceptionEventArgs e)
+    {
+        Say(6, "UnobservedTaskException: " + e.Exception);
+    }
 
     static string HookLogPath()
     {
@@ -335,6 +584,7 @@ internal static class StartupHook
      *  a log that cannot be written must not take the game's startup down with it. */
     static void Say(int priority, string text)
     {
+        text = Redact(text);
         Log(priority, text);
         string line = "[RimDroid] " + text;
         try { Console.WriteLine(line); Console.Out.Flush(); } catch { }
@@ -832,7 +1082,9 @@ internal static class StartupHook
     // 4 info, 5 warning, 6 error (android/log.h)
     static void Log(int priority, string text)
     {
+        text = Redact(text);
         try { AndroidLog(priority, Tag, text); }
         catch { }
+        WriteDiag(priority, "HOOK", text);
     }
 }

@@ -153,6 +153,8 @@ This is an independent project. To help keep it going, contributions are welcome
 Please report issues or request features via
 [GitHub Issues](https://github.com/udarmolota/RimDroid/issues). Tap **Report a bug** in the app's
 side menu right after the problem happens — attach the zip so we can see what your device is doing.
+See [docs/diagnostics.md](docs/diagnostics.md) for the unified log format, storage locations,
+rotation, verbose mode and how to retrieve/export diagnostics.
 
 Running a big or long-lived colony? **Tell us how it holds up** — long-save reports are exactly the
 data we're missing, and they're how the device recommendations here will get more precise.
