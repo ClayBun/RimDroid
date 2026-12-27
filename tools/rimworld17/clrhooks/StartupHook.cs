@@ -358,9 +358,43 @@ internal static class StartupHook
             if (!string.IsNullOrEmpty(sid)) diagSessionId = sid;
             string v = Environment.GetEnvironmentVariable("RIMDROID_DIAG_VERBOSE");
             diagVerbose = v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase);
+            // Only latch once the path is known: the hook can run before Java
+            // exports the diag env, and latching then would silence the .NET
+            // sink for the whole process.
+            if (diagLogPath != null) diagResolved = true;
         }
         catch { }
-        finally { diagResolved = true; }
+    }
+
+    // Cross-writer rotation lock: rimdroid_diag.lock beside the log, held
+    // around size-check + rotate + append. FileShare.None is an exclusive
+    // flock on Unix/Android, the same lock the native writer takes with
+    // flock() and Java takes via JNI into libdiaglog (FileChannel locks are
+    // fcntl/POSIX and per-process, so they cannot exclude same-process
+    // writers). Bounded retries; null means append without rotating.
+    static FileStream TryDiagRotationLock()
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(diagLogPath);
+            string baseName = Path.GetFileNameWithoutExtension(diagLogPath);
+            if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(baseName)) return null;
+            string lockPath = Path.Combine(dir, baseName + ".lock");
+            for (int i = 0; i < 50; i++)
+            {
+                try
+                {
+                    return new FileStream(lockPath, FileMode.OpenOrCreate,
+                        FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException)
+                {
+                    System.Threading.Thread.Sleep(2);   /* at most ~100 ms */
+                }
+            }
+        }
+        catch { }
+        return null;
     }
 
     static string Redact(string input)
@@ -402,15 +436,22 @@ internal static class StartupHook
         if (string.IsNullOrEmpty(line) || diagLogPath == null) return;
         lock (diagFileGate)
         {
+            FileStream rotationLock = null;
             try
             {
                 string dir = Path.GetDirectoryName(diagLogPath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                rotationLock = TryDiagRotationLock();
                 long size = File.Exists(diagLogPath) ? new FileInfo(diagLogPath).Length : 0;
-                if (size + DiagUtf8.GetByteCount(line) > DiagMaxBytes) RotateDiagLocked();
+                if (rotationLock != null && size + DiagUtf8.GetByteCount(line) > DiagMaxBytes)
+                    RotateDiagLocked();
                 File.AppendAllText(diagLogPath, line, DiagUtf8);
             }
             catch { }
+            finally
+            {
+                try { rotationLock?.Dispose(); } catch { }
+            }
         }
     }
 

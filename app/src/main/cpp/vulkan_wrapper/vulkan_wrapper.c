@@ -22,6 +22,7 @@
 
 #include "fps_pacer.h"
 #include "tex_shrink.h"
+#include "vk_mem_log_classify.h"
 #include "../diag_log.h"
 
 #define API __attribute__((visibility("default")))
@@ -362,9 +363,7 @@ __attribute__((format(printf, 1, 2))) static void vkmem_log(const char* fmt, ...
     vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
     __android_log_print(ANDROID_LOG_INFO, "RimDroid/vkmem", "%s", line);
-    int is_err = strstr(line, "failed") != NULL || strstr(line, "FAILED") != NULL
-              || strstr(line, "NOT valid") != NULL || strstr(line, "OUT OF SETS") != NULL;
-    rd_diag_log(is_err ? 'E' : 'D', "VK_MEM", "%s", line);
+    rd_diag_log(rd_vk_mem_log_level(line), "VK_MEM", "%s", line);
 }
 #define MLOG(...) vkmem_log(__VA_ARGS__)
 #define SLOTS 65536

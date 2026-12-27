@@ -37,7 +37,14 @@ Private app storage (`Context.getFilesDir()`), normally:
   rimdroid_diag.3.log
   rimdroid_diag.4.log
   native_crash.log        synchronous native crash records (signal, fault address, PC/LR/SP)
+  rimdroid_diag.lock      rotation lock file (flock; not a log, never exported)
 ```
+
+The Java, native and .NET writers all append to the same file, so size-check,
+rotation and append run under one shared `flock()` on `rimdroid_diag.lock`
+(native directly, Java via JNI into `libdiaglog`, .NET via `FileShare.None`).
+If the lock cannot be taken within ~100 ms the batch is appended without
+rotating instead of blocking. Crash records stay lock-free.
 
 Rotation runs automatically: each file is capped at **4 MB**, and at most **5 files** are
 kept (active + `.1` .. `.4`, about 20 MB total). When a size limit is reached the older

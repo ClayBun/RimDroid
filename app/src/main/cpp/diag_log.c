@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -60,13 +61,25 @@ static volatile long g_diag_writer_pid;
 
 static pthread_mutex_t g_diag_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_diag_cfg_init;
-static char g_diag_path_buf[512];
-static char g_diag_crash_buf[512];
-static char g_diag_sid_buf[64] = "unknown";
-static const char* volatile g_diag_path;
-static const char* volatile g_diag_crash_path;
-static const char* volatile g_diag_sid = g_diag_sid_buf;
-static volatile int g_diag_verbose;
+/* Double-buffered config behind a seqlock: reload writes the inactive slot
+ * and flips g_diag_cfg_active between two sequence bumps, readers copy the
+ * active slot and retry if the sequence moved. The previous code rewrote the
+ * path/sid buffers in place while the writer thread and the crash handler
+ * read them unsynchronised, so a reload could hand out a torn path. The
+ * seqlock copy is also what the signal handler uses (bounded retries, no
+ * mutex, no allocation). */
+typedef struct {
+    char path[512];
+    char crash_path[512];
+    char sid[64];
+    int has_path;
+    int has_crash_path;
+    int verbose;
+} RdDiagCfg;
+static RdDiagCfg g_diag_cfg[2] = { { "", "", "unknown", 0, 0, 0 }, { "", "", "unknown", 0, 0, 0 } };
+static volatile int g_diag_cfg_active;
+static volatile unsigned g_diag_cfg_seq;
+static volatile long long g_diag_last_reload_ms;
 
 static const char* g_diag_handler_module = "NATIVE";
 static char g_diag_handler_mod_buf[48] = "NATIVE";
@@ -83,28 +96,44 @@ static long rd_diag_tid(void) {
 
 /* ---- configuration ------------------------------------------------------------------------- */
 
+static long long rd_diag_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+/* Caller holds g_diag_cfg_mu. */
 static void rd_diag_load_config_locked(void) {
     const char* p = getenv("RIMDROID_DIAG_LOG");
     const char* cp = getenv("RIMDROID_DIAG_CRASH_LOG");
     const char* sid = getenv("RIMDROID_DIAG_SESSION");
     const char* v = getenv("RIMDROID_DIAG_VERBOSE");
-    g_diag_path = NULL;
-    g_diag_crash_path = NULL;
-    if (p && p[0]) {
-        snprintf(g_diag_path_buf, sizeof(g_diag_path_buf), "%s", p);
-        g_diag_path = g_diag_path_buf;
+    int next = __atomic_load_n(&g_diag_cfg_active, __ATOMIC_RELAXED) ^ 1;
+    RdDiagCfg* c = &g_diag_cfg[next];
+    c->has_path = (p && p[0]) ? 1 : 0;
+    c->has_crash_path = (cp && cp[0]) ? 1 : 0;
+    snprintf(c->path, sizeof(c->path), "%s", c->has_path ? p : "");
+    snprintf(c->crash_path, sizeof(c->crash_path), "%s", c->has_crash_path ? cp : "");
+    snprintf(c->sid, sizeof(c->sid), "%s", (sid && sid[0]) ? sid : "unknown");
+    c->verbose = (v && (v[0] == '1' || v[0] == 't' || v[0] == 'T')) ? 1 : 0;
+    __atomic_add_fetch(&g_diag_cfg_seq, 1, __ATOMIC_ACQ_REL);   /* odd: publishing */
+    __atomic_store_n(&g_diag_cfg_active, next, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_diag_cfg_seq, 1, __ATOMIC_ACQ_REL);   /* even: stable */
+    __atomic_store_n(&g_diag_last_reload_ms, rd_diag_now_ms(), __ATOMIC_RELAXED);
+}
+
+/* Copy the active config. Bounded retries so the crash handler can use it;
+ * returns 0 only if a reload kept racing for the whole retry budget. */
+static int rd_diag_snapshot_cfg(RdDiagCfg* out) {
+    for (int i = 0; i < 10000; i++) {
+        unsigned s1 = __atomic_load_n(&g_diag_cfg_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        int active = __atomic_load_n(&g_diag_cfg_active, __ATOMIC_ACQUIRE);
+        *out = g_diag_cfg[active];
+        unsigned s2 = __atomic_load_n(&g_diag_cfg_seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) return 1;
     }
-    if (cp && cp[0]) {
-        snprintf(g_diag_crash_buf, sizeof(g_diag_crash_buf), "%s", cp);
-        g_diag_crash_path = g_diag_crash_buf;
-    }
-    if (sid && sid[0]) {
-        snprintf(g_diag_sid_buf, sizeof(g_diag_sid_buf), "%s", sid);
-    } else {
-        snprintf(g_diag_sid_buf, sizeof(g_diag_sid_buf), "unknown");
-    }
-    g_diag_sid = g_diag_sid_buf;
-    g_diag_verbose = (v && (v[0] == '1' || v[0] == 't' || v[0] == 'T')) ? 1 : 0;
+    return 0;
 }
 
 static void rd_diag_init_cfg(void) {
@@ -126,7 +155,8 @@ void rd_diag_reload_config(void) {
 
 int rd_diag_is_verbose(void) {
     rd_diag_init_cfg();
-    return g_diag_verbose;
+    RdDiagCfg cfg;
+    return rd_diag_snapshot_cfg(&cfg) ? cfg.verbose : 0;
 }
 
 /* ---- redaction (stack-only, never logs credentials/tokens/emails) ---------------------------- */
@@ -297,13 +327,13 @@ static void rd_diag_safe_module(char* out, size_t cap, const char* module) {
 }
 
 static size_t rd_diag_build_line(char* out, size_t cap, char level,
-                                 const char* module, const char* msg) {
+                                 const char* module, const char* msg, const char* sid) {
     char ts[40];
     char mod[48];
     rd_diag_format_ts(ts, sizeof(ts));
     rd_diag_safe_module(mod, sizeof(mod), module);
     int n = snprintf(out, cap, "%s | %c | sid=%s | %s | pid=%ld tid=%ld | %s",
-                     ts, level, g_diag_sid ? g_diag_sid : "unknown",
+                     ts, level, (sid && sid[0]) ? sid : "unknown",
                      mod, (long)getpid(), rd_diag_tid(), msg ? msg : "");
     if (n < 0) n = 0;
     size_t len = (size_t)n;
@@ -349,10 +379,37 @@ static void rd_diag_write_bytes(int fd, const char* data, size_t len) {
     }
 }
 
+/* Cross-writer rotation lock: rimdroid_diag.lock beside the log, held with
+ * flock() around size-check + rotate + append. Java takes the same flock via
+ * JNI into this library (FileChannel locks are fcntl/POSIX: per-process, so
+ * they would not exclude the native/.NET writers in the same process, and
+ * flock and fcntl locks do not interact on Linux), .NET via FileShare.None
+ * (flock on Unix). Bounded retries: if the lock cannot be taken, the batch
+ * is appended without rotating rather than blocking the caller. The crash
+ * path (allow_rotate == 0) stays lock-free O_APPEND for signal safety. */
+static int rd_diag_try_lock_file(const char* log_path) {
+    size_t plen = strlen(log_path);
+    if (plen < 5 || plen > 500 || strcmp(log_path + plen - 4, ".log") != 0) return -1;
+    char lock_path[512];
+    size_t blen = plen - 4;
+    memcpy(lock_path, log_path, blen);
+    memcpy(lock_path + blen, ".lock", 6);   /* includes the NUL */
+    int fd = open(lock_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    for (int i = 0; i < 50; i++) {
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
+        if (errno != EWOULDBLOCK && errno != EAGAIN) break;
+        usleep(2000);   /* at most ~100 ms, on a writer thread */
+    }
+    close(fd);
+    return -1;
+}
+
 static void rd_diag_write_record(const char* path, const char* line, size_t len, int allow_rotate) {
     if (!path || !path[0] || !line || len == 0) return;
     int saved_errno = errno;
-    if (allow_rotate) {
+    int lock_fd = allow_rotate ? rd_diag_try_lock_file(path) : -1;
+    if (allow_rotate && lock_fd >= 0) {
         struct stat st;
         if (stat(path, &st) == 0 && st.st_size >= 0 &&
             (unsigned long long)st.st_size + (unsigned long long)len > (unsigned long long)RD_DIAG_MAX_BYTES) {
@@ -363,6 +420,10 @@ static void rd_diag_write_record(const char* path, const char* line, size_t len,
     if (fd >= 0) {
         rd_diag_write_bytes(fd, line, len);
         close(fd);
+    }
+    if (lock_fd >= 0) {
+        flock(lock_fd, LOCK_UN);
+        close(lock_fd);
     }
     errno = saved_errno;
 }
@@ -420,18 +481,20 @@ static void* rd_diag_writer_main(void* arg) {
     char line[RD_DIAG_LINE_MAX];
     for (;;) {
         int did_work = 0;
+        RdDiagCfg cfg;
+        const char* path = rd_diag_snapshot_cfg(&cfg) && cfg.has_path ? cfg.path : NULL;
         unsigned dropped = __atomic_exchange_n(&g_diag_dropped, 0, __ATOMIC_ACQ_REL);
-        if (dropped > 0) {
+        if (dropped > 0 && path) {
             char warn[192];
             snprintf(warn, sizeof(warn),
                      "dropped %u queued diagnostic line(s) (backpressure)", dropped);
-            size_t wlen = rd_diag_build_line(line, sizeof(line), 'W', "DIAG", warn);
-            rd_diag_write_record(g_diag_path, line, wlen, 1);
+            size_t wlen = rd_diag_build_line(line, sizeof(line), 'W', "DIAG", warn, cfg.sid);
+            rd_diag_write_record(path, line, wlen, 1);
             did_work = 1;
         }
         unsigned len = 0;
         while (rd_diag_dequeue(line, &len)) {
-            if (len > 0) rd_diag_write_record(g_diag_path, line, len, 1);
+            if (len > 0 && path) rd_diag_write_record(path, line, len, 1);
             did_work = 1;
         }
         if (!did_work) usleep(5000);
@@ -475,9 +538,21 @@ static void rd_diag_constructor(void) {
 
 void rd_diag_log(char level, const char* module, const char* fmt, ...) {
     rd_diag_init_cfg();
-    const char* path = g_diag_path;
-    if (!path) return;
-    if ((level == 'D' || level == 'V') && !g_diag_verbose) return;
+    RdDiagCfg cfg;
+    if (!rd_diag_snapshot_cfg(&cfg)) return;
+    if (!cfg.has_path) {
+        /* A library may log before Java exports the diag env; retry the env
+         * read at most once a second instead of staying silent for the whole
+         * process lifetime. */
+        long long now = rd_diag_now_ms();
+        long long last = __atomic_load_n(&g_diag_last_reload_ms, __ATOMIC_RELAXED);
+        if (now - last < 1000) return;
+        if (!__atomic_compare_exchange_n(&g_diag_last_reload_ms, &last, now, 0,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+        rd_diag_reload_config();
+        if (!rd_diag_snapshot_cfg(&cfg) || !cfg.has_path) return;
+    }
+    if ((level == 'D' || level == 'V') && !cfg.verbose) return;
 
     char msg[768];
     if (fmt) {
@@ -491,11 +566,11 @@ void rd_diag_log(char level, const char* module, const char* fmt, ...) {
     }
 
     char line[RD_DIAG_LINE_MAX];
-    size_t len = rd_diag_build_line(line, sizeof(line), level, module, msg);
+    size_t len = rd_diag_build_line(line, sizeof(line), level, module, msg, cfg.sid);
 
     rd_diag_ensure_writer();
     if (!__atomic_load_n(&g_diag_async_ok, __ATOMIC_ACQUIRE)) {
-        rd_diag_write_record(path, line, len, 1);
+        rd_diag_write_record(cfg.path, line, len, 1);
         return;
     }
     if (!rd_diag_enqueue(line, (unsigned)len)) {
@@ -604,8 +679,10 @@ static const char* rd_diag_sig_name(int sig) {
 
 static void rd_diag_emit_crash(const char* module, int sig, int code,
                                uint64_t addr, uint64_t pc, uint64_t lr, uint64_t sp) {
-    const char* path = g_diag_path;
-    const char* crash_path = g_diag_crash_path;
+    RdDiagCfg cfg;
+    if (!rd_diag_snapshot_cfg(&cfg)) return;
+    const char* path = cfg.has_path ? cfg.path : NULL;
+    const char* crash_path = cfg.has_crash_path ? cfg.crash_path : NULL;
     if (!path && !crash_path) return;
 
     char line[768];
@@ -614,7 +691,7 @@ static void rd_diag_emit_crash(const char* module, int sig, int code,
     size_t pos = 0;
     pos = rd_diag_append_ts_signal(line, pos, sizeof(line));
     pos = rd_diag_append_str(line, pos, sizeof(line), " | F | sid=");
-    pos = rd_diag_append_str(line, pos, sizeof(line), g_diag_sid ? g_diag_sid : "unknown");
+    pos = rd_diag_append_str(line, pos, sizeof(line), cfg.sid[0] ? cfg.sid : "unknown");
     pos = rd_diag_append_str(line, pos, sizeof(line), " | ");
     pos = rd_diag_append_str(line, pos, sizeof(line), mod);
     pos = rd_diag_append_str(line, pos, sizeof(line), " | pid=");
@@ -692,7 +769,8 @@ static void rd_diag_crash_handler(int sig, siginfo_t* info, void* uctx) {
 
 void rd_diag_install_crash_handler(const char* module, int include_segv) {
     rd_diag_reload_config();
-    if (!g_diag_path && !g_diag_crash_path) return;
+    RdDiagCfg cfg;
+    if (!rd_diag_snapshot_cfg(&cfg) || (!cfg.has_path && !cfg.has_crash_path)) return;
     if (module && module[0]) {
         rd_diag_safe_module(g_diag_handler_mod_buf, sizeof(g_diag_handler_mod_buf), module);
         g_diag_handler_module = g_diag_handler_mod_buf;
@@ -716,3 +794,43 @@ void rd_diag_install_crash_handler(const char* module, int include_segv) {
         (void)sigaction(sig, &sa, &g_diag_prev_sa[sig]);
     }
 }
+
+#ifdef __ANDROID__
+#include <jni.h>
+
+/* Java side of the rotation lock (DiagLog.writeLinesSync). Returns the lock
+ * fd (>= 0) or -1 when another writer holds it / the lock file cannot be
+ * opened; Java retries briefly, then appends without rotating. */
+JNIEXPORT jint JNICALL
+Java_com_rimdroid_DiagLog_nativeDiagTryLock(JNIEnv* env, jclass cls, jstring log_path) {
+    (void)cls;
+    if (!log_path) return -1;
+    const char* path = (*env)->GetStringUTFChars(env, log_path, NULL);
+    if (!path) return -1;
+    int fd = -1;
+    size_t plen = strlen(path);
+    if (plen >= 5 && plen <= 500 && strcmp(path + plen - 4, ".log") == 0) {
+        char lock_path[512];
+        size_t blen = plen - 4;
+        memcpy(lock_path, path, blen);
+        memcpy(lock_path + blen, ".lock", 6);
+        fd = open(lock_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+        if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+    (*env)->ReleaseStringUTFChars(env, log_path, path);
+    return fd;
+}
+
+JNIEXPORT void JNICALL
+Java_com_rimdroid_DiagLog_nativeDiagUnlock(JNIEnv* env, jclass cls, jint fd) {
+    (void)env;
+    (void)cls;
+    if (fd >= 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+#endif /* __ANDROID__ */

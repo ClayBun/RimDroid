@@ -76,6 +76,49 @@ public final class DiagLog {
         }
     };
 
+    /* Cross-writer rotation lock: rimdroid_diag.lock, held with flock() around
+     * size-check + rotate + append, shared with the native writer (diag_log.c)
+     * and the .NET hook (FileShare.None = flock on Unix). FileChannel locks
+     * cannot be used here: on Android they are fcntl/POSIX locks, which are
+     * per-process (the three writers share one process, so they would not
+     * exclude each other) and do not interact with flock at all. The flock
+     * therefore goes through JNI into libdiaglog. FILE_LOCK above still
+     * serialises Java writers (drain thread vs fatal sync) before the flock
+     * is attempted, so there is no same-JVM lock overlap to handle. */
+    private static final boolean NATIVE_LOCK_AVAILABLE = loadDiagLogLibrary();
+
+    private static boolean loadDiagLogLibrary() {
+        try {
+            System.loadLibrary("diaglog");
+            return true;
+        } catch (Throwable ignored) {
+            return false;   /* appends still work; rotation just is not locked */
+        }
+    }
+
+    private static native int nativeDiagTryLock(String logPath);
+    private static native void nativeDiagUnlock(int fd);
+
+    /** Bounded flock attempt (~100 ms); -1 means append without rotating. */
+    private static int tryRotationLock(File lf) {
+        if (!NATIVE_LOCK_AVAILABLE) return -1;
+        for (int i = 0; i < 50; i++) {
+            try {
+                int fd = nativeDiagTryLock(lf.getAbsolutePath());
+                if (fd >= 0) return fd;
+            } catch (Throwable ignored) {
+                return -1;
+            }
+            try {
+                Thread.sleep(2);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return -1;
+            }
+        }
+        return -1;
+    }
+
     private DiagLog() {}
 
     /** Initializes the diagnostic directory, session ID, verbose flag, and async writer thread. */
@@ -247,17 +290,26 @@ public final class DiagLog {
         if (lf == null || text == null || text.isEmpty()) return;
         byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
         synchronized (FILE_LOCK) {
+            int lockFd = -1;
             try {
                 File dir = lf.getParentFile();
                 if (dir != null && !dir.isDirectory()) //noinspection ResultOfMethodCallIgnored
                     dir.mkdirs();
-                if (lf.length() + bytes.length > MAX_FILE_BYTES) {
+                lockFd = tryRotationLock(lf);
+                if (lockFd >= 0 && lf.length() + bytes.length > MAX_FILE_BYTES) {
                     rotateLocked(lf);
                 }
                 try (FileOutputStream out = new FileOutputStream(lf, true)) {
                     out.write(bytes);
                 }
-            } catch (IOException ignored) {}
+            } catch (IOException ignored) {
+            } finally {
+                if (lockFd >= 0) {
+                    try {
+                        nativeDiagUnlock(lockFd);
+                    } catch (Throwable ignored) {}
+                }
+            }
         }
     }
 
