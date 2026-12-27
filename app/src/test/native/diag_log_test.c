@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "diag_log.h"
+#include "vulkan_wrapper/vk_mem_log_classify.h"
 
 static char *read_all(const char *path, long *out_len) {
     FILE *f = fopen(path, "rb");
@@ -33,18 +34,40 @@ static char *read_all(const char *path, long *out_len) {
     return buf;
 }
 
+static void test_vk_mem_classify(void) {
+    /* The real-session flood: healthy pool summaries are detail, not errors. */
+    assert(rd_vk_mem_log_level("descriptor pool #1850 destroyed: peak 1 sets of 1, 0 failed allocations") == 'D');
+    assert(rd_vk_mem_log_level("descriptor pool #20 destroyed: peak 124 sets of 1024, 0 failed allocations") == 'D');
+    assert(rd_vk_mem_log_level("descriptor pool #7 destroyed: peak 3 sets of 64, 2 failed allocations") == 'E');
+    assert(rd_vk_mem_log_level("vkAllocateMemory 64 MB (type 1) failed: -2") == 'E');
+    assert(rd_vk_mem_log_level("descriptor pool #9 OUT OF SETS: result -1000069000 asking 1, live 1 of 1 (peak 1)") == 'E');
+    assert(rd_vk_mem_log_level("shader module #3 is NOT valid SPIR-V: 128 bytes, first word 0x00000000") == 'E');
+    assert(rd_vk_mem_log_level("descriptor pool #4: maxSets 64 (declared /64), flags 0x0, -> result -2, GPU memory of the process 10 -> 10 MB (+0 MB)") == 'E');
+    assert(rd_vk_mem_log_level("descriptor pool #4: maxSets 64 (declared /64), flags 0x0, -> result 0, GPU memory of the process 10 -> 10 MB (+0 MB)") == 'D');
+    assert(rd_vk_mem_log_level("device memory live 100 MB in 10 allocations (peak 120 MB, largest 64 MB)") == 'D');
+    assert(rd_vk_mem_log_level("textures shrunk: 5, ~10 MB saved, 0 readbacks of a dropped level") == 'D');
+}
+
 int main(void) {
+    test_vk_mem_classify();
     char dir[] = "/tmp/rd_diag_testXXXXXX";
     assert(mkdtemp(dir) != NULL);
     char log[512], crash[512];
     snprintf(log, sizeof(log), "%s/rimdroid_diag.log", dir);
     snprintf(crash, sizeof(crash), "%s/native_crash.log", dir);
+    /* Logging before Java exports the env must not silence the sink for the
+     * whole process: the next call after the throttle window picks it up. */
+    unsetenv("RIMDROID_DIAG_LOG");
+    unsetenv("RIMDROID_DIAG_CRASH_LOG");
+    rd_diag_reload_config();
+    rd_diag_log('I', "TEST", "before env was set");
     setenv("RIMDROID_DIAG_LOG", log, 1);
     setenv("RIMDROID_DIAG_CRASH_LOG", crash, 1);
     setenv("RIMDROID_DIAG_SESSION", "TEST-SID", 1);
     setenv("RIMDROID_DIAG_VERBOSE", "0", 1);
     rd_diag_reload_config();
 
+    usleep(1100000);   /* past the 1 s reload throttle */
     rd_diag_log('I', "TEST", "hello password=secret123 token: abcdef Authorization: Bearer eyJabcdefghij user foo@example.com");
     rd_diag_log('W', "TEST", "warn no=%d", 42);
     rd_diag_log('D', "TEST", "debug hidden");
@@ -60,6 +83,7 @@ int main(void) {
     assert(strstr(s, "foo@example.com") == NULL);
     assert(strstr(s, "debug hidden") == NULL);
     assert(strstr(s, "warn no=42") != NULL);
+    assert(strstr(s, "before env was set") == NULL);
     free(s);
 
     setenv("RIMDROID_DIAG_VERBOSE", "1", 1);
@@ -88,7 +112,9 @@ int main(void) {
     DIR *d = opendir(dir);
     assert(d != NULL);
     for (struct dirent *e = readdir(d); e != NULL; e = readdir(d)) {
-        if (strncmp(e->d_name, "rimdroid_diag", 13) == 0) files++;
+        size_t nl = strlen(e->d_name);
+        if (strncmp(e->d_name, "rimdroid_diag", 13) == 0 && nl > 4 &&
+            strcmp(e->d_name + nl - 4, ".log") == 0) files++;   /* not the .lock file */
     }
     closedir(d);
     struct stat st;
