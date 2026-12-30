@@ -61,9 +61,11 @@ public class ModsFragment extends Fragment {
     private final List<GameInstance> instances = new ArrayList<>();
     private final List<Object> rows = new ArrayList<>();   // String = section header, Row = a mod
     private boolean editable;
-    private View btnSort, btnEnableAll, btnDisableAll, btnCopy, btnCheckUpdates;
+    private View btnSort, btnEnableAll, btnDisableAll, btnCopy, btnCheckUpdates, btnShrink;
     /** The update check's answers and the ones being asked, by mod folder (mods.ModUpdates). */
     private final java.util.Map<File, com.rimdroid.mods.ModUpdates.Status> updates = new java.util.HashMap<>();
+    /** When each answer was asked for: a mod installed since then has none (see refresh). */
+    private final java.util.Map<File, Long> askedAt = new java.util.HashMap<>();
     private final java.util.Set<File> checking = new java.util.HashSet<>();
     /** Workshop IDs of the installed mods, read once per refresh (0 = none). */
     private final java.util.Map<File, Long> workshopIds = new java.util.HashMap<>();
@@ -129,6 +131,8 @@ public class ModsFragment extends Fragment {
                 Navigation.findNavController(v).navigate(R.id.action_open_install));
         btnSort = v.findViewById(R.id.btn_mods_sort);
         btnSort.setOnClickListener(x -> sort());
+        // A long press orders the mods no rule places by name, as RimPy does.
+        btnSort.setOnLongClickListener(x -> { sort(true); return true; });
         btnEnableAll = v.findViewById(R.id.btn_mods_enable_all);
         btnDisableAll = v.findViewById(R.id.btn_mods_disable_all);
         btnEnableAll.setOnClickListener(x -> enableAllShown());
@@ -137,6 +141,80 @@ public class ModsFragment extends Fragment {
         btnCopy.setOnClickListener(x -> chooseCopyTarget());
         btnCheckUpdates = v.findViewById(R.id.btn_mods_check_updates);
         btnCheckUpdates.setOnClickListener(x -> checkAllUpdates());
+        btnShrink = v.findViewById(R.id.btn_mods_shrink);
+        btnShrink.setOnClickListener(x -> findBigPictures());
+    }
+
+    // ---- oversized mod pictures (mods.BigTextures) ----
+
+    /** Looks for them off the UI thread, then asks before any file changes. */
+    private void findBigPictures() {
+        GameInstance gi = current();
+        if (gi == null) return;
+        android.content.Context app = requireContext().getApplicationContext();
+        File mods = new File(gi.getGamePath(), "Mods");
+        btnShrink.setEnabled(false);
+        Toast.makeText(app, R.string.mods_shrink_looking, Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            List<com.rimdroid.mods.BigTextures.Item> found = com.rimdroid.mods.BigTextures.find(mods);
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                if (!isAdded() || getView() == null) return;
+                refresh();
+                if (found.isEmpty()) { Toast.makeText(app, R.string.mods_shrink_none, Toast.LENGTH_LONG).show(); return; }
+                long bytes = 0;
+                for (com.rimdroid.mods.BigTextures.Item i : found) bytes += i.bytes;
+                new MaterialAlertDialogBuilder(requireContext(), R.style.ThemeOverlay_RimDroid_ButtonDialog)
+                        .setTitle(R.string.mods_shrink)
+                        .setMessage(getString(R.string.mods_shrink_confirm, found.size(),
+                                com.rimdroid.mods.BigTextures.MIN_SIDE, android.text.format.Formatter.formatShortFileSize(app, bytes)))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.mods_shrink_go, (d, w) -> shrinkPictures(found))
+                        .show();
+            });
+        }, "rd-big-textures").start();
+    }
+
+    /** One picture at a time (an 8K one takes 256 MB while it is open); Cancel stops after the current. */
+    private void shrinkPictures(List<com.rimdroid.mods.BigTextures.Item> items) {
+        if (InstanceShortcuts.isGameRunning(requireContext())) {
+            Toast.makeText(requireContext(), R.string.mods_game_running, Toast.LENGTH_LONG).show();
+            return;
+        }
+        android.content.Context app = requireContext().getApplicationContext();
+        View box = getLayoutInflater().inflate(R.layout.dialog_texcache_progress, null);
+        TextView label = box.findViewById(R.id.tv_texcache_progress);
+        android.widget.ProgressBar bar = box.findViewById(R.id.pb_texcache);
+        bar.setMax(items.size());
+        label.setText(getString(R.string.texcache_progress, 0, items.size()));
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        androidx.appcompat.app.AlertDialog dialog = new MaterialAlertDialogBuilder(requireContext())
+                .setTitle(R.string.mods_shrink)
+                .setView(box)
+                .setCancelable(false)
+                .setNegativeButton(android.R.string.cancel, (d, w) -> stop.set(true))
+                .show();
+        android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+        new Thread(() -> {
+            int shrunk = 0, done = 0;
+            long saved = 0;
+            for (com.rimdroid.mods.BigTextures.Item i : items) {
+                if (stop.get()) break;
+                long s = com.rimdroid.mods.BigTextures.shrink(i);
+                if (s > 0) { shrunk++; saved += s; }
+                int at = ++done;
+                ui.post(() -> {
+                    bar.setProgress(at);
+                    label.setText(app.getString(R.string.texcache_progress, at, items.size()));
+                });
+            }
+            int n = shrunk;
+            long freed = saved;
+            ui.post(() -> {
+                if (isAdded() && dialog.isShowing()) dialog.dismiss();
+                Toast.makeText(app, app.getString(R.string.mods_shrink_done, n, items.size(),
+                        android.text.format.Formatter.formatShortFileSize(app, freed)), Toast.LENGTH_LONG).show();
+            });
+        }, "rd-shrink-textures").start();
     }
 
     // ---- Workshop updates (mods.ModUpdates) ---------------------------------
@@ -153,39 +231,59 @@ public class ModsFragment extends Fragment {
         return out;
     }
 
+    /** The listed mods with no Workshop ID: Steam cannot be asked about them. */
+    private int unlinkedMods() {
+        int n = 0;
+        for (Object o : rows) {
+            ModList.Mod m = o instanceof Row ? ((Row) o).mod : null;
+            Long id = m != null ? workshopIds.get(m.folder) : null;
+            if (m != null && !m.official && (id == null || id == 0)) n++;
+        }
+        return n;
+    }
+
     private void checkAllUpdates() {
         List<ModList.Mod> mods = workshopMods();
+        if (mods.isEmpty() && unlinkedMods() > 0) { showCheckResult(0, 0, unlinkedMods()); return; }
         if (mods.isEmpty()) { Toast.makeText(requireContext(), R.string.mods_update_none_checkable, Toast.LENGTH_SHORT).show(); return; }
         checkUpdates(mods, true);
     }
 
     /** Asks Steam about these mods off the UI thread; {@code summary}: then say how many have updates. */
     private void checkUpdates(List<ModList.Mod> mods, boolean summary) {
+        int unlinked = summary ? unlinkedMods() : 0;
         List<File> dirs = new ArrayList<>();
         for (ModList.Mod m : mods) dirs.add(m.folder);
         checking.addAll(dirs);
         adapter.notifyDataSetChanged();
         android.content.Context app = requireContext().getApplicationContext();
+        long asked = System.currentTimeMillis();
         new Thread(() -> {
             java.util.Map<File, com.rimdroid.mods.ModUpdates.Status> result = com.rimdroid.mods.ModUpdates.check(dirs);
             new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                 checking.removeAll(dirs);
-                updates.putAll(result);
+                for (Map.Entry<File, com.rimdroid.mods.ModUpdates.Status> answer : result.entrySet()) {
+                    if (com.rimdroid.mods.ModUpdates.installedSince(answer.getKey(), asked)) continue;
+                    updates.put(answer.getKey(), answer.getValue());
+                    askedAt.put(answer.getKey(), asked);
+                }
                 if (!isAdded()) return;
                 adapter.notifyDataSetChanged();
                 List<ModList.Mod> outdated = new ArrayList<>();
-                boolean unknown = false;
+                int noAnswer = 0;
                 for (ModList.Mod m : mods) {
                     com.rimdroid.mods.ModUpdates.Status st = result.get(m.folder);
                     if (st == com.rimdroid.mods.ModUpdates.Status.UPDATE) outdated.add(m);
-                    else if (st != com.rimdroid.mods.ModUpdates.Status.CURRENT) unknown = true;
+                    else if (st != com.rimdroid.mods.ModUpdates.Status.CURRENT) noAnswer++;
                 }
                 if (summary) {
-                    if (outdated.isEmpty()) {
-                        Toast.makeText(app, unknown ? R.string.mods_update_failed : R.string.mods_update_all_current,
+                    if (outdated.isEmpty() && noAnswer < mods.size() && noAnswer + unlinked > 0) {
+                        showCheckResult(mods.size() - noAnswer, noAnswer, unlinked);
+                    } else if (outdated.isEmpty()) {
+                        Toast.makeText(app, noAnswer > 0 ? R.string.mods_update_failed : R.string.mods_update_all_current,
                                 Toast.LENGTH_LONG).show();
                     } else {
-                        offerUpdates(outdated);
+                        offerUpdates(outdated, notChecked(noAnswer, unlinked));
                     }
                 } else if (mods.size() == 1) {
                     com.rimdroid.mods.ModUpdates.Status st = result.get(mods.get(0).folder);
@@ -197,13 +295,30 @@ public class ModsFragment extends Fragment {
         }, "rd-mod-updates").start();
     }
 
+    /** How many mods the check says nothing about, and why; "" when it covered them all. */
+    private String notChecked(int noAnswer, int unlinked) {
+        StringBuilder sb = new StringBuilder();
+        if (noAnswer > 0) sb.append(getString(R.string.mods_update_no_answer, noAnswer)).append("\n\n");
+        if (unlinked > 0) sb.append(getString(R.string.mods_update_not_checked, unlinked));
+        return sb.toString().trim();
+    }
+
+    /** No updates, but not every mod could be checked: "all up to date" would be untrue. */
+    private void showCheckResult(int current, int noAnswer, int unlinked) {
+        new MaterialAlertDialogBuilder(requireContext())
+                .setTitle(getString(R.string.mods_update_current_count, current))
+                .setMessage(notChecked(noAnswer, unlinked))
+                .setPositiveButton(android.R.string.ok, null)
+                .show();
+    }
+
     /** "N mods have updates: download them?" and then the usual Workshop download into this instance. */
-    private void offerUpdates(List<ModList.Mod> outdated) {
+    private void offerUpdates(List<ModList.Mod> outdated, String unchecked) {
         StringBuilder names = new StringBuilder();
         for (ModList.Mod m : outdated) names.append("• ").append(m.name).append('\n');
         new MaterialAlertDialogBuilder(requireContext(), R.style.ThemeOverlay_RimDroid_ButtonDialog)
                 .setTitle(getString(R.string.mods_update_found, outdated.size()))
-                .setMessage(names.toString().trim())
+                .setMessage((names + "\n" + unchecked).trim())
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.mods_update_download, (d, w) -> downloadUpdates(outdated))
                 .show();
@@ -236,10 +351,19 @@ public class ModsFragment extends Fragment {
         if (root != null) Navigation.findNavController(root).navigate(R.id.action_download_game, args);
     }
 
+    private final Runnable modsChanged = () -> { if (isAdded()) refresh(); };
+
+    @Override
+    public void onPause() {
+        if (com.rimdroid.ContentInstaller.modsChanged == modsChanged) com.rimdroid.ContentInstaller.modsChanged = null;
+        super.onPause();
+    }
+
     @Override
     public void onResume() {
         super.onResume();
         refresh();   // mods may have been installed or downloaded in the meantime
+        com.rimdroid.ContentInstaller.modsChanged = modsChanged;   // ... or while this screen is open
         // A fresher copy of the players' load-order rules for the next sort, at most once a day.
         com.rimdroid.mods.CommunityRules.refreshInBackground(requireContext().getApplicationContext());
     }
@@ -266,6 +390,7 @@ public class ModsFragment extends Fragment {
             btnEnableAll.setEnabled(false);
             btnDisableAll.setEnabled(false);
             btnCopy.setEnabled(false);
+            btnShrink.setEnabled(false);
             adapter.notifyDataSetChanged();
             return;
         }
@@ -281,8 +406,11 @@ public class ModsFragment extends Fragment {
         btnEnableAll.setEnabled(editable);
         btnDisableAll.setEnabled(editable);
         btnCopy.setEnabled(!running);
+        btnShrink.setEnabled(!running);
         workshopIds.clear();
         for (ModList.Mod m : mods) if (!m.official) workshopIds.put(m.folder, com.rimdroid.mods.ModUpdates.workshopId(m.folder));
+        // Checked while its update was still downloading: "update" is no longer true once installed.
+        updates.keySet().removeIf(f -> com.rimdroid.mods.ModUpdates.installedSince(f, askedAt.getOrDefault(f, 0L)));
         btnCheckUpdates.setEnabled(true);
 
         String q = etSearch.getText().toString().trim().toLowerCase(Locale.ROOT);
@@ -494,7 +622,7 @@ public class ModsFragment extends Fragment {
         new MaterialAlertDialogBuilder(requireContext(), R.style.ThemeOverlay_RimDroid_ButtonDialog)
                 .setMessage(getString(R.string.mods_disable_all_confirm, ids.size()))
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.mods_disable_all, (d, w) -> {
+                .setPositiveButton(R.string.mods_disable_dependents_apply, (d, w) -> {
                     File dir = new File(gi.getGamePath());
                     List<String> order = ModList.activeOrder(dir);
                     if (order == null) return;
@@ -508,7 +636,19 @@ public class ModsFragment extends Fragment {
 
     // ---- load order ----
 
-    private void sort() {
+    private void sort() { sort(false); }
+
+    /** @param alphabetical mods no rule places go by name instead of keeping their places */
+    /** "   needed by: A, B, C and 2 more" under a missing or switched-off dependency. */
+    private void appendNeededBy(StringBuilder sb, @Nullable List<String> who) {
+        if (who == null || who.isEmpty()) return;
+        int shown = Math.min(who.size(), 3);
+        String names = android.text.TextUtils.join(", ", who.subList(0, shown));
+        if (who.size() > shown) names = getString(R.string.mods_needed_by_more, names, who.size() - shown);
+        sb.append("\n   ").append(getString(R.string.mods_needed_by, names));
+    }
+
+    private void sort(boolean alphabetical) {
         GameInstance gi = current();
         if (gi == null) return;
         File dir = new File(gi.getGamePath());
@@ -517,19 +657,25 @@ public class ModsFragment extends Fragment {
         List<ModList.Mod> mods = ModList.installed(dir);
         Map<String, ModList.Mod> byId = ModList.byId(mods);
         com.rimdroid.mods.ModSorter.Result r = com.rimdroid.mods.ModSorter.sort(order, byId,
-                com.rimdroid.mods.CommunityRules.load(requireContext()));
+                com.rimdroid.mods.CommunityRules.load(requireContext()), alphabetical);
 
         StringBuilder sb = new StringBuilder();
         sb.append(r.moved == 0 ? getString(R.string.mods_sort_nochange) : getString(R.string.mods_sort_moved, r.moved));
         if (!r.missing.isEmpty()) {
             sb.append("\n\n").append(getString(R.string.mods_sort_missing));
             for (ModList.Dependency d : r.missing)
+            {
                 sb.append("\n• ").append(d.displayName.isEmpty() ? d.packageId : d.displayName)
                   .append(d.workshopId.isEmpty() ? "" : "  (" + d.workshopId + ")");
+                appendNeededBy(sb, r.neededBy.get(d.packageId));
+            }
         }
         if (!r.inactive.isEmpty()) {
             sb.append("\n\n").append(getString(R.string.mods_sort_inactive));
-            for (ModList.Mod m : r.inactive) sb.append("\n• ").append(m.name);
+            for (ModList.Mod m : r.inactive) {
+                sb.append("\n• ").append(m.name);
+                appendNeededBy(sb, r.neededBy.get(m.packageId));
+            }
         }
         if (!r.incompatible.isEmpty()) {
             sb.append("\n\n").append(getString(R.string.mods_sort_incompatible));
@@ -537,10 +683,7 @@ public class ModsFragment extends Fragment {
         }
         if (!r.conflicts.isEmpty()) {
             sb.append("\n\n").append(getString(R.string.mods_sort_conflicts));
-            for (String id : r.conflicts) {
-                ModList.Mod m = byId.get(id);
-                sb.append("\n• ").append(m != null ? m.name : id);
-            }
+            for (String s : r.conflicts) sb.append("\n• ").append(s);
         }
         MaterialAlertDialogBuilder b = new MaterialAlertDialogBuilder(requireContext(), R.style.ThemeOverlay_RimDroid_ButtonDialog)
                 .setTitle(R.string.mods_sort_title)
@@ -862,7 +1005,7 @@ public class ModsFragment extends Fragment {
                 ModList.Mod mod = r.mod;
                 upd.setOnClickListener(x -> {
                     if (updates.get(mod.folder) == com.rimdroid.mods.ModUpdates.Status.UPDATE) {
-                        offerUpdates(java.util.Collections.singletonList(mod));
+                        offerUpdates(java.util.Collections.singletonList(mod), "");
                     } else {
                         checkUpdates(java.util.Collections.singletonList(mod), false);
                     }
