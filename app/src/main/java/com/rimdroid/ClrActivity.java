@@ -101,6 +101,10 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
 
     /** button: 0 left, 1 right, 2 middle. */
     static void inMouse(int button, int down, float x, float y) {
+        if (button == 0) {
+            ClrActivity a = current;
+            if (a != null) a.onLeftMouseEvent(down != 0);
+        }
         if (!waylithCreated) { glfwMouse(button, down, x, y); return; }
         int bit = button == 0 ? 1 : button == 1 ? 2 : 4;
         wButtons = down != 0 ? wButtons | bit : wButtons & ~bit;
@@ -173,14 +177,72 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
      * also bits 2-9 the map cell size in game pixels and bits 10-20 / 21-31 the cell under the pointer.
      */
     static native int placingMode();
+    /** Focused editable text control packed by RimDroidClrHooks: bits 0..7 focusSeq, bits 8..15 clickGen, bit 29 LMB held, bit 30 multiline. */
+    static native int textFocusState();
+    /** Requests RimDroidClrHooks to clear the current game text-field focus on the game thread. */
+    static native void requestTextUnfocus();
     /** Where the game last moved the pointer itself (glfwSetCursorPos), in game pixels; false if it didn't. */
     static native boolean glfwTakeCursorWarp(float[] out);
+
+    private static final int TEXT_FOCUS_SEQ_MASK = 0xFF;
+    private static final int TEXT_FOCUS_CLICK_SHIFT = 8;
+    private static final int TEXT_FOCUS_CLICK_MASK = 0xFF;
+    private static final int TEXT_FOCUS_LMB_HELD = 1 << 29;
+    private static final int TEXT_FOCUS_MULTILINE = 1 << 30;
+    private static final long AUTO_HIDE_DEBOUNCE_MS = 60;
+    private static final long OUTSIDE_CLICK_CHECK_MS = 100;
 
     // In-game overlay, the same global setting as 1.5/1.6 (Settings → Frame rate).
     private ClrInput input;   // on-screen controls, soft and physical keyboard
     private com.rimdroid.input.GamepadHandler gamepad;   // a physical controller, as on 1.6
+    private android.widget.FrameLayout rootView;
     private android.view.SurfaceView surface;
     private int bufferW, bufferH;   // the game's window in game pixels (the surface buffer)
+    private boolean autoKeyboardEnabled = true;
+    private boolean physicalKeyboard;   // connected: the phone's keyboard stays closed (its button still opens it)
+    private int lastFocusSeq;
+    private int lastClickGen;
+    private int lastShownFocusSeq;
+    private int pendingShowFocusSeq;
+    private boolean pendingShowMultiline;
+    private boolean pendingRestartOnly;
+    private boolean autoOpenedKeyboard;
+    // Modal dialogs (e.g. Main Menu → Options) absorb clicks outside the window without clearing
+    // GUIUtility.keyboardControl, leaving an auto-opened keyboard stuck until clicking inside the
+    // dialog. Track left clicks while auto-opened: if clickGen does not advance after release,
+    // the click missed all text fields → hide the keyboard and unfocus the lingering field.
+    private boolean watchingOutsideClick;
+    private int clickDownGen;
+    private final Runnable outsideClickDismiss = this::runOutsideClickDismiss;
+    private final Runnable deferredAutoHide = () -> {
+        if ((textFocusState() & TEXT_FOCUS_SEQ_MASK) == 0 && autoOpenedKeyboard) {
+            autoOpenedKeyboard = false;
+            lastShownFocusSeq = 0;
+            watchingOutsideClick = false;
+            ui.removeCallbacks(this.outsideClickDismiss);
+            if (input != null) input.hideKeyboard();
+        }
+    };
+    private void runOutsideClickDismiss() {
+        if (!watchingOutsideClick || !autoOpenedKeyboard) {
+            watchingOutsideClick = false;
+            return;
+        }
+        watchingOutsideClick = false;
+        int raw = textFocusState();
+        int seq = raw & TEXT_FOCUS_SEQ_MASK;
+        int curGen = (raw >>> TEXT_FOCUS_CLICK_SHIFT) & TEXT_FOCUS_CLICK_MASK;
+        if (seq != 0 && curGen != clickDownGen) return;   // click landed inside an editable text field
+        autoOpenedKeyboard = false;
+        lastShownFocusSeq = 0;
+        pendingShowFocusSeq = 0;
+        ui.removeCallbacks(deferredAutoHide);
+        if (input != null) input.hideKeyboard();
+        if (seq != 0 || lastFocusSeq != 0) {
+            requestTextUnfocus();
+            lastFocusSeq = 0;
+        }
+    }
     private TextView fpsText;
     private PerfOverlayView perfView;
     private PerfSampler perfSampler;
@@ -191,11 +253,14 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         current = this;
+        // "Count play time on Steam": the session lives in this process, as long as the game does.
+        if (savedInstanceState == null) com.rimdroid.steam.SteamPlaytime.startInGame(this, getIntent());
         System.loadLibrary("glfw");
         String instanceName = getIntent().getStringExtra(EXTRA_INSTANCE);
         InstanceSettings settings = instanceName != null ? new InstanceSettings(instanceName) : null;
         dragPan = settings == null || settings.isDragPan();
         fpsCap = settings != null ? settings.getFpsCap() : 0;
+        autoKeyboardEnabled = settings == null || settings.isAutoKeyboard();
         float refresh = useFastestRefreshRate(fpsCap);
         surface = new android.view.SurfaceView(this);
         // The instance's render size (Settings: render scale or a black-margin preset), as on the 1.6
@@ -267,12 +332,21 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
         scroll.setFillViewport(true);   // the text fills the strip, so a tap anywhere on it closes it
         text.setOnClickListener(x -> scroll.setVisibility(android.view.View.GONE));
         android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        rootView = root;
         if (boxAspect > 0f) root.addView(surface, new android.widget.FrameLayout.LayoutParams(boxW, boxH, android.view.Gravity.CENTER));
         else root.addView(surface);
         root.setBackgroundColor(0xFF000000);
         // On-screen controls above the picture (below the log strip and the FPS overlay); touches
         // they do not take fall through to the surface (TouchInput).
         input = new ClrInput(this, root, instanceName);
+        input.setKeyboardCallbacks(this::onKeyboardDismissedByUser, () -> {
+            if (surface != null) surface.requestFocus();
+            applyImmersiveUi();
+        });
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (input != null) input.onImeVisibilityChanged(insets.isVisible(android.view.WindowInsets.Type.ime()));
+            return v.onApplyWindowInsets(insets);
+        });
         // A physical controller drives the on-screen controls' cursor and keys, as on the 1.6 engines
         // (GamepadHandler); 1.7 had no gamepad at all. Sticks and triggers come as generic motion to
         // the focused view only, so the surface takes focus.
@@ -298,8 +372,7 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
         // hang; a tap on it hides it.
         logStrip = scroll;
         scroll.setVisibility(android.view.View.GONE);
-        getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
-                | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        applyImmersiveUi();
 
         String name = getIntent().getStringExtra(EXTRA_INSTANCE);
         GameInstance gi = name != null ? new GameInstance(name) : null;
@@ -409,8 +482,18 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
             // The 1.6 built-in mod is no use on 1.7 (see BuiltinControllerUiMod.install): off if on.
             com.rimdroid.BuiltinControllerUiMod.setActive(new File(gamePath), false);
             String safe = com.rimdroid.game.SafeStart.gameArgument(new File(gamePath));   // a safe start's own data folder
+            java.util.List<String> gameArgs = new java.util.ArrayList<>();
+            if (safe != null) gameArgs.add(safe);
+            // The game's own switch (since 1.7.5041, older builds ignore it): textures compressed on
+            // the CPU. 5041 split its BC7 compute shader into two passes, opaque blocks and the rest,
+            // and on Adreno (610 and 840 both) some blocks of the texture atlases are written by
+            // neither: black squares and bits of other sprites, worst in the small mips, so rubble
+            // turned into coloured dots when zoomed out. The engine keeps CPU-made textures in a cache
+            // folder of their own (tag "bc7f..s"), so the damaged ones are not picked up again.
+            // GPUs without BC have the GPU encoder off already (DotnetPatcher.gpuTextureEncoder).
+            if (!DotnetEngine.bcConversion(gi)) gameArgs.add("-CpuTextureEncode");
             int code = runClr(coreclr, assembly, logFile.getAbsolutePath(), keys, values,
-                    safe != null ? new String[] { safe } : new String[0]);
+                    gameArgs.toArray(new String[0]));
             Log.i(TAG, "runClr returned " + code);
             append("\n=== finished: " + code + " ===\n");
         } catch (Throwable t) {
@@ -475,7 +558,23 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
                 @Override public void onInputDeviceChanged(int id) { refreshGamepadControls(); }
             };
 
+    /** A real keyboard with letters. Mice, touchpads and gamepads may call themselves one (as in Zomdroid). */
+    private static boolean hasPhysicalKeyboard() {
+        for (int id : android.view.InputDevice.getDeviceIds()) {
+            android.view.InputDevice d = android.view.InputDevice.getDevice(id);
+            if (d == null || d.isVirtual() || !d.supportsSource(android.view.InputDevice.SOURCE_KEYBOARD)
+                    || d.getKeyboardType() != android.view.InputDevice.KEYBOARD_TYPE_ALPHABETIC) continue;
+            String name = String.valueOf(d.getName()).toLowerCase(java.util.Locale.ROOT);
+            if (name.contains("mouse") || name.contains("touch") || name.contains("remote")
+                    || name.contains("gamepad") || name.contains("controller")) continue;
+            boolean[] keys = d.hasKeys(android.view.KeyEvent.KEYCODE_A, android.view.KeyEvent.KEYCODE_SPACE);
+            if (keys[0] && keys[1]) return true;
+        }
+        return false;
+    }
+
     private void refreshGamepadControls() {
+        physicalKeyboard = hasPhysicalKeyboard();
         boolean pad = com.rimdroid.input.GamepadHandler.hasConnectedGamepad();
         if (pad == lastPadConnected) return;
         lastPadConnected = pad;
@@ -607,9 +706,103 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
     private final android.view.Choreographer.FrameCallback cursorWarp = new android.view.Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTimeNanos) {
             if (input != null && glfwTakeCursorWarp(cursorWarpPos)) input.controls.setCursorFromGame(cursorWarpPos[0], cursorWarpPos[1]);
+            pollAutoKeyboard();
             android.view.Choreographer.getInstance().postFrameCallback(this);
         }
     };
+
+    private void applyImmersiveUi() {
+        getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+    }
+
+    private void onLeftMouseEvent(boolean down) {
+        if (down) {
+            ui.removeCallbacks(outsideClickDismiss);
+            if (autoKeyboardEnabled && autoOpenedKeyboard) {
+                int raw = textFocusState();
+                clickDownGen = (raw & TEXT_FOCUS_SEQ_MASK) != 0
+                        ? ((raw >>> TEXT_FOCUS_CLICK_SHIFT) & TEXT_FOCUS_CLICK_MASK)
+                        : lastClickGen;
+                watchingOutsideClick = true;
+            } else {
+                watchingOutsideClick = false;
+            }
+        } else if (watchingOutsideClick) {
+            ui.removeCallbacks(outsideClickDismiss);
+            ui.postDelayed(outsideClickDismiss, OUTSIDE_CLICK_CHECK_MS);
+        }
+    }
+
+    private void onKeyboardDismissedByUser() {
+        autoOpenedKeyboard = false;
+        lastShownFocusSeq = 0;
+        watchingOutsideClick = false;
+        ui.removeCallbacks(outsideClickDismiss);
+        ui.removeCallbacks(deferredAutoHide);
+        pendingShowFocusSeq = 0;
+        if (!autoKeyboardEnabled) return;
+        if ((textFocusState() & TEXT_FOCUS_SEQ_MASK) != 0 || lastFocusSeq != 0) {
+            requestTextUnfocus();
+            lastFocusSeq = 0;
+        }
+    }
+
+    private void pollAutoKeyboard() {
+        if (rootView != null && input != null) {
+            android.view.WindowInsets wi = rootView.getRootWindowInsets();
+            if (wi != null) input.onImeVisibilityChanged(wi.isVisible(android.view.WindowInsets.Type.ime()));
+        }
+        int raw = textFocusState();
+        int seq = raw & TEXT_FOCUS_SEQ_MASK;
+        int clickGen = (raw >>> TEXT_FOCUS_CLICK_SHIFT) & TEXT_FOCUS_CLICK_MASK;
+        boolean lmb = (raw & TEXT_FOCUS_LMB_HELD) != 0;
+        boolean multi = (raw & TEXT_FOCUS_MULTILINE) != 0;
+        if (!autoKeyboardEnabled || physicalKeyboard) {
+            lastFocusSeq = seq;
+            if (seq != 0) lastClickGen = clickGen;
+            return;
+        }
+        if (seq != 0) {
+            ui.removeCallbacks(deferredAutoHide);
+            lastFocusSeq = seq;
+            if (clickGen != lastClickGen) {
+                lastClickGen = clickGen;
+                watchingOutsideClick = false;
+                ui.removeCallbacks(outsideClickDismiss);
+                boolean switchingField = lastShownFocusSeq != 0 && lastShownFocusSeq != seq
+                        && input != null && input.isKeyboardAccepting();
+                if (lmb) {
+                    pendingShowFocusSeq = seq;
+                    pendingShowMultiline = multi;
+                    pendingRestartOnly = switchingField;
+                } else if (input != null) {
+                    pendingShowFocusSeq = 0;
+                    autoOpenedKeyboard = true;
+                    lastShownFocusSeq = seq;
+                    if (switchingField) input.restartKeyboard(multi);
+                    else input.showKeyboard(multi);
+                }
+            } else if (pendingShowFocusSeq == seq && !lmb) {
+                pendingShowFocusSeq = 0;
+                if (input != null) {
+                    autoOpenedKeyboard = true;
+                    lastShownFocusSeq = seq;
+                    if (pendingRestartOnly) input.restartKeyboard(pendingShowMultiline);
+                    else input.showKeyboard(pendingShowMultiline);
+                }
+            }
+        } else {
+            pendingShowFocusSeq = 0;
+            if (lastFocusSeq != 0) {
+                lastFocusSeq = 0;
+                if (autoOpenedKeyboard) {
+                    ui.removeCallbacks(deferredAutoHide);
+                    ui.postDelayed(deferredAutoHide, AUTO_HIDE_DEBOUNCE_MS);
+                }
+            }
+        }
+    }
 
     @Override protected void onResume() {
         super.onResume();
@@ -618,8 +811,17 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
         if (fpsText != null) { fpsLastTimeMs = 0; ui.removeCallbacks(fpsTextTick); ui.postDelayed(fpsTextTick, 1000); }
         if (perfHandler != null) { perfHandler.removeCallbacks(perfTick); perfHandler.post(perfTick); }
         if (gamepad != null) gamepad.start();
+        int raw = textFocusState();
+        lastFocusSeq = raw & TEXT_FOCUS_SEQ_MASK;
+        if (lastFocusSeq != 0) lastClickGen = (raw >>> TEXT_FOCUS_CLICK_SHIFT) & TEXT_FOCUS_CLICK_MASK;
+        lastShownFocusSeq = 0;
+        pendingShowFocusSeq = 0;
+        autoOpenedKeyboard = false;
+        watchingOutsideClick = false;
+        ui.removeCallbacks(outsideClickDismiss);
         android.view.Choreographer.getInstance().postFrameCallback(cursorWarp);
         if (surface != null) surface.requestFocus();
+        applyImmersiveUi();
         inputManager = (android.hardware.input.InputManager) getSystemService(INPUT_SERVICE);
         if (inputManager != null) inputManager.registerInputDeviceListener(padListener, null);
         refreshGamepadControls();
@@ -631,6 +833,13 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
         super.onPause();
         if (gamepad != null) gamepad.stop();
         android.view.Choreographer.getInstance().removeFrameCallback(cursorWarp);
+        ui.removeCallbacks(deferredAutoHide);
+        pendingShowFocusSeq = 0;
+        lastShownFocusSeq = 0;
+        autoOpenedKeyboard = false;
+        watchingOutsideClick = false;
+        ui.removeCallbacks(outsideClickDismiss);
+        if (input != null) input.hideKeyboard();
         if (inputManager != null) inputManager.unregisterInputDeviceListener(padListener);
         if (input != null) input.controls.resetAll();   // nothing stays held while away
         ui.removeCallbacks(fpsTextTick);
@@ -638,6 +847,7 @@ public class ClrActivity extends com.ludeon.waylith.WaylithActivity {
     }
 
     @Override protected void onDestroy() {
+        if (isFinishing()) com.rimdroid.steam.SteamPlaytime.stop();
         if (waylithCreated) nativeDestroy(isFinishing());
         if (current == this) current = null;
         super.onDestroy();

@@ -109,6 +109,7 @@ public class LauncherFragment extends Fragment {
         }
 
         maybeShowReleaseNotes();
+        showRepackWarning(view);
         showNews(view);
     }
 
@@ -128,6 +129,20 @@ public class LauncherFragment extends Fragment {
             List<com.rimdroid.SteamNews.Item> fresh = com.rimdroid.SteamNews.fetch(app);
             if (fresh != null) mainHandler.post(() -> { if (isAdded() && getView() != null) fillNews(getView(), fresh); });
         }, "rd-news").start();
+    }
+
+    /** A copy not signed with the release key: says so in red at the top, with a link to the original. */
+    private void showRepackWarning(View view) {
+        if (!com.rimdroid.ReportSummary.isRepacked(requireContext())) return;
+        TextView warning = view.findViewById(R.id.tv_not_original);
+        String url = getString(R.string.url_github_releases);
+        warning.setText(getString(R.string.not_original_warning) + "\n" + getString(R.string.not_original_link, url));
+        warning.setVisibility(View.VISIBLE);
+        warning.setOnClickListener(v -> {
+            try {
+                startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url)));
+            } catch (Exception ignored) {}   // no browser
+        });
     }
 
     private void fillNews(View view, List<com.rimdroid.SteamNews.Item> items) {
@@ -457,6 +472,10 @@ public class LauncherFragment extends Fragment {
 
     private void launchInstance(GameInstance gi) {
         if (gi == null) return;
+        if (com.rimdroid.PendingModInstalls.isInstalling()) {   // the game would read half-replaced mods
+            android.widget.Toast.makeText(requireContext(), R.string.mods_install_busy, android.widget.Toast.LENGTH_LONG).show();
+            return;
+        }
         // A safe start that died unnoticed must not carry its defaults into this normal launch.
         com.rimdroid.game.SafeStart.settle(requireContext(), new File(gi.getGamePath()));
         // Block launching a game copy that's missing base content (Data/Core etc.) — it would just
@@ -538,6 +557,12 @@ public class LauncherFragment extends Fragment {
     }
 
     private void startGame(GameInstance gi) {
+        // "Count play time on Steam": a Steam sign-in first (or none), then the game counts the hours.
+        SteamPlaytimeLaunch.start(this, login -> launchGame(gi, login));
+    }
+
+    /** @param steam the Steam sign-in the game counts play time with, or null */
+    private void launchGame(GameInstance gi, com.rimdroid.steam.SteamLogin steam) {
         LauncherPreferences.requireSingleton().setLastInstanceName(gi.getName());
         clearLog();
 
@@ -548,7 +573,9 @@ public class LauncherFragment extends Fragment {
                 return;
             }
             appendLog("Starting RimWorld 1.7 on .NET (experimental)...");
-            requireContext().startActivity(com.rimdroid.game.DotnetEngine.launchIntent(requireContext(), gi));
+            android.content.Intent clr = com.rimdroid.game.DotnetEngine.launchIntent(requireContext(), gi);
+            com.rimdroid.steam.SteamPlaytime.putExtras(clr, steam);
+            requireContext().startActivity(clr);
             return;
         }
 
@@ -561,7 +588,9 @@ public class LauncherFragment extends Fragment {
             new Thread(() -> {
                 try {
                     if (gi.settings().isTexCache()) buildTextureCache(gi);
-                    app.startActivity(com.rimdroid.game.NativeEngine.prepare(app, gi));
+                    android.content.Intent unity = com.rimdroid.game.NativeEngine.prepare(app, gi);
+                    com.rimdroid.steam.SteamPlaytime.putExtras(unity, steam);
+                    app.startActivity(unity);
                 } catch (java.io.IOException | RuntimeException e) {
                     Log.e(TAG, "Native engine launch failed", e);
                     appendLog(app.getString(R.string.native_engine_failed, e.getMessage()));
@@ -572,6 +601,7 @@ public class LauncherFragment extends Fragment {
 
         android.content.Intent gameIntent = new android.content.Intent(requireContext(), GameActivity.class);
         gameIntent.putExtra(GameActivity.EXTRA_INSTANCE_NAME, gi.getName());   // per-instance scale + controls
+        com.rimdroid.steam.SteamPlaytime.putExtras(gameIntent, steam);
         requireContext().startActivity(gameIntent);
 
         new Thread(() -> {

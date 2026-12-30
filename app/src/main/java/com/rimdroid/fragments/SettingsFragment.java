@@ -63,6 +63,8 @@ public class SettingsFragment extends Fragment {
 
         Switch swDebug        = view.findViewById(R.id.sw_debug);
         Switch swDragPan      = view.findViewById(R.id.sw_drag_pan);
+        Switch swAutoKeyboard = view.findViewById(R.id.sw_auto_keyboard);
+        View tvAutoKeyboardHint = view.findViewById(R.id.tv_auto_keyboard_hint);
         Switch swReverse      = view.findViewById(R.id.sw_reverse_landscape);
         Switch swCompat       = view.findViewById(R.id.sw_compat_mode);
         Switch swHaptic       = view.findViewById(R.id.sw_haptic);
@@ -120,6 +122,10 @@ public class SettingsFragment extends Fragment {
         boolean nativeMonoOffered = com.rimdroid.game.NativeMono.isSupported(engineInstance);
         boolean nativeEngineOffered = com.rimdroid.game.NativeEngine.isSupported(engineInstance);
         waylithInstance = engineInstance != null && com.rimdroid.game.DotnetEngine.isWaylith(engineInstance);
+        swAutoKeyboard.setVisibility(waylithInstance ? View.VISIBLE : View.GONE);
+        tvAutoKeyboardHint.setVisibility(waylithInstance ? View.VISIBLE : View.GONE);
+        swAutoKeyboard.setChecked(inst.isAutoKeyboard());
+        swAutoKeyboard.setOnCheckedChangeListener((btn, checked) -> inst.setAutoKeyboard(checked));
         RadioGroup rgEngine = view.findViewById(R.id.rg_engine);
         view.findViewById(R.id.rb_engine_box64_mono).setVisibility(nativeMonoOffered ? View.VISIBLE : View.GONE);
         view.findViewById(R.id.tv_engine_box64_mono_hint).setVisibility(nativeMonoOffered ? View.VISIBLE : View.GONE);
@@ -197,14 +203,9 @@ public class SettingsFragment extends Fragment {
         });
         // The whole Advanced card is collapsed by default (power-user diagnostics — too many testers
         // wandered in). Tap the header to expand/collapse; the arrow flips to match.
-        final TextView advHeader = view.findViewById(R.id.tv_advanced_header);
-        final View advContent = view.findViewById(R.id.ll_advanced_content);
-        advHeader.setOnClickListener(v -> {
-            boolean show = advContent.getVisibility() != View.VISIBLE;
-            advContent.setVisibility(show ? View.VISIBLE : View.GONE);
-            advHeader.setCompoundDrawablesWithIntrinsicBounds(0, 0,
-                    show ? android.R.drawable.arrow_up_float : android.R.drawable.arrow_down_float, 0);
-        });
+        collapsible(view.findViewById(R.id.tv_advanced_header), view.findViewById(R.id.ll_advanced_content));
+        // So is the renderer card: the defaults suit nearly everyone (2026-12-29).
+        collapsible(view.findViewById(R.id.tv_video_header), view.findViewById(R.id.ll_video_content));
 
         // (The old Steam auth-only spike + on-device sound-pack generator shared this button; both are
         //  gone now — Steam auth moved to the Download screen, and audio is always-on raw Vorbis.)
@@ -447,6 +448,16 @@ public class SettingsFragment extends Fragment {
     }
 
     /** The toolbar's second, smaller line; null clears it (on leaving: other screens have none). */
+    /** A card that opens and closes at a tap on its header; the arrow flips to match. */
+    private static void collapsible(android.widget.TextView header, View content) {
+        header.setOnClickListener(v -> {
+            boolean show = content.getVisibility() != View.VISIBLE;
+            content.setVisibility(show ? View.VISIBLE : View.GONE);
+            header.setCompoundDrawablesWithIntrinsicBounds(0, 0,
+                    show ? android.R.drawable.arrow_up_float : android.R.drawable.arrow_down_float, 0);
+        });
+    }
+
     private void setToolbarSubtitle(String text) {
         if (getActivity() instanceof androidx.appcompat.app.AppCompatActivity) {
             androidx.appcompat.app.ActionBar ab =
